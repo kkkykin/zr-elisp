@@ -17,8 +17,11 @@
 ;; `:vc-only t' additionally requires source files to be registered with an
 ;; Emacs VC backend, such as Git.  This filter is optional for each rule.
 ;;
-;; `zr-shadowfile-queue-directory' queues existing files; use
-;; `zr-shadowfile-queue-file' for one file, optionally with a one-off target.
+;; `zr-shadowfile-queue-directory' queues new and changed files by comparing
+;; source modification times and sizes with successful copies.  A prefix
+;; argument forces a full scan.  `zr-shadowfile-queue-file' forces one file,
+;; optionally with a one-off target.  Rules with `:queue-on-enable t' also
+;; scan their sources when the mode is enabled; this is off by default.
 ;; Successful Emacs saves queue new and changed files.
 ;; `zr-shadowfile-copy-files' (C-x 4 s)
 ;; copies the saved disk bytes and creates destination parent directories.
@@ -27,7 +30,7 @@
 ;; seconds after the last successful save.  Zero schedules an immediate copy.
 ;; Use `zr-shadowfile-wait' to wait for a batch; exiting flushes delayed copies
 ;; with a time limit and asks before leaving unsuccessful copies pending.
-;; Failed copies remain pending in `zr-shadowfile-pending-file'.
+;; Pending tasks and successful versions persist through `multisession'.
 ;; Tasks whose source no longer exists are discarded when copying.
 ;;
 ;; Pending copies retain their resolved source and destination even when
@@ -38,6 +41,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'multisession)
 (require 'vc)
 
 (declare-function zr-tramp-webdav-copy-file-async "zr-tramp-webdav")
@@ -64,6 +68,11 @@ delay.  Automatic copies need no per-file confirmation.  Explicit copying
 and exit copying bypass the delay.  Other transports remain synchronous.
 Manually queuing existing files does not start automatic copies.
 
+:queue-on-enable t scans this rule's source when the mode is enabled,
+queuing new and changed files without starting automatic copies.  The
+default nil only restores pending tasks.  Unavailable sources are reported
+and skipped without preventing activation.  Remote scans may connect.
+
 :vc-only t restricts a rule to source files registered with an Emacs VC
 backend, such as Git.  Files added to Git's index qualify even before their
 first commit; untracked and ignored files do not.  The default nil allows
@@ -83,16 +92,19 @@ Another save or queue request uses the matching rule's current :async setting."
   :type '(repeat (plist :options
                        ((:source file) (:destination file)
                         (:async (choice (const nil) (const t) number))
+                        (:queue-on-enable boolean)
                         (:vc-only boolean)
                         (:include (choice (const nil) regexp))
                         (:exclude (choice (const nil) regexp)))))
   :group 'zr-shadowfile)
 
-(defcustom zr-shadowfile-pending-file
-  (locate-user-emacs-file "zr-shadowfile-pending.eld")
-  "Local file storing pending copies as data, or nil to keep them in memory.
-This is machine-local state.  Changes take effect when the mode is reenabled."
-  :type '(choice (const :tag "Memory only" nil) file)
+(defcustom zr-shadowfile-persist-state t
+  "Whether pending tasks and successful copy versions persist across sessions.
+Storage follows `multisession-storage' and `multisession-directory', using
+a separate key for this machine.  Only one Emacs may write this state at a
+time.  Without an init file, multisession keeps values in memory.
+Changes take effect when the mode is reenabled."
+  :type 'boolean
   :group 'zr-shadowfile)
 
 (defcustom zr-shadowfile-noquery nil
@@ -116,16 +128,20 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
 
 (defvar zr-shadowfile-mode)
 (defvar zr-shadowfile--active nil)
-(defvar zr-shadowfile--state-file nil)
+(defvar zr-shadowfile--state nil)
+(defvar zr-shadowfile--state-directory nil)
+(defvar zr-shadowfile--state-lock-file nil)
 (defvar zr-shadowfile--pending (make-hash-table :test #'equal)
   "Pending task records, keyed by (SOURCE . DESTINATION).")
-(defvar zr-shadowfile--pending-dirty nil)
+(defvar zr-shadowfile--copied (make-hash-table :test #'equal)
+  "Successful source fingerprints, keyed by (SOURCE . DESTINATION).")
+(defvar zr-shadowfile--state-dirty nil)
 (defvar zr-shadowfile--revision 0)
 (defvar zr-shadowfile--batch nil)
 (defvar zr-shadowfile--inhibit-automatic nil)
 
 (cl-defstruct (zr-shadowfile--task (:constructor zr-shadowfile--make-task))
-  revision async deadline timer timer-token ready buffer)
+  revision async deadline fingerprint timer timer-token ready buffer)
 
 (cl-defstruct (zr-shadowfile--batch (:constructor zr-shadowfile--make-batch))
   copies tasks buffer job cancel timer failed (copied 0) done)
@@ -179,7 +195,8 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
        (user-error "Invalid copy rule: %S" rule))
      (let (keys)
        (cl-loop for (key value) on rule by #'cddr do
-                (unless (and (memq key '(:source :destination :async :vc-only :include :exclude))
+                (unless (and (memq key '(:source :destination :async :queue-on-enable
+                                        :vc-only :include :exclude))
                              (not (memq key keys)))
                   (user-error "Invalid or repeated copy rule option: %S" key))
                 (push key keys)
@@ -187,9 +204,9 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
                  ((eq key :async)
                   (unless (zr-shadowfile--async-value-p value)
                     (user-error "Copy rule :async must be nil, t, or nonnegative seconds")))
-                 ((eq key :vc-only)
+                 ((memq key '(:vc-only :queue-on-enable))
                   (unless (memq value '(nil t))
-                    (user-error "Copy rule :vc-only must be nil or t")))
+                    (user-error "Copy rule %S must be nil or t" key)))
                  ((memq key '(:source :destination))
                   (unless (and (stringp value) (not (string-empty-p value)))
                     (user-error "%S requires a path" key)))
@@ -212,6 +229,7 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
            (user-error "Copy destination must be outside its source: %s" destination)))
        (list :type type :source source :destination destination
              :async (plist-get rule :async)
+             :queue-on-enable (plist-get rule :queue-on-enable)
              :vc-only (plist-get rule :vc-only)
              :include (plist-get rule :include) :exclude (plist-get rule :exclude))))
    zr-shadowfile-rules))
@@ -252,72 +270,98 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
     (maphash (lambda (pair _) (push pair copies)) zr-shadowfile--pending)
     copies))
 
+(defun zr-shadowfile--fingerprint (file)
+  "Return FILE's modification time and size, or nil for a non-regular file."
+  (when-let* ((attributes (file-attributes file 'integer))
+              ((null (file-attribute-type attributes))))
+    (list (time-convert (file-attribute-modification-time attributes) 'list)
+          (file-attribute-size attributes))))
+
+(defun zr-shadowfile--fingerprint-p (value)
+  "Whether VALUE is a source modification time and size fingerprint."
+  (and (proper-list-p value) (= (length value) 2)
+       (proper-list-p (car value)) (= (length (car value)) 4)
+       (cl-every #'integerp (car value))
+       (natnump (cadr value))))
+
+(defun zr-shadowfile--storage-file-p (file)
+  "Whether FILE belongs to the active multisession storage directory."
+  (and zr-shadowfile--state-directory
+       (zr-shadowfile--relative-name file zr-shadowfile--state-directory)))
+
 (defun zr-shadowfile--pending-records ()
-  "Return pending paths, :async settings, and automatic copy deadlines."
+  "Return pending paths, copy policies, deadlines, and source fingerprints."
   (let (records)
     (maphash (lambda (pair task)
                (push (list (car pair) (cdr pair) (zr-shadowfile--task-async task)
-                           (zr-shadowfile--task-deadline task)) records))
+                           (zr-shadowfile--task-deadline task)
+                           (zr-shadowfile--task-fingerprint task)) records))
              zr-shadowfile--pending)
     records))
 
-(defun zr-shadowfile--read-pending ()
-  "Read and merge pending copies from the active state file."
-  (when (and zr-shadowfile--state-file (file-exists-p zr-shadowfile--state-file))
-    (let ((copies (with-temp-buffer
-                    (insert-file-contents zr-shadowfile--state-file)
-                    (let ((data (read (current-buffer))))
-                      (skip-chars-forward " \t\r\n")
-                      (unless (eobp) (user-error "Trailing data in pending-copy file"))
-                      data)))
-          imported)
-      ;; Path-only pending data has no asynchronous opt-in.  Preserve its
-      ;; resolved paths using the default policy, then write complete records.
-      (when (and copies (proper-list-p copies)
-                 (cl-every (lambda (pair)
-                             (and (consp pair) (stringp (car pair)) (stringp (cdr pair))))
-                           copies))
-        (setq copies (mapcar (lambda (pair) (list (car pair) (cdr pair) nil nil)) copies)
-              imported t))
-      (unless (and (proper-list-p copies)
-                   (cl-every (lambda (record)
-                               (and (proper-list-p record) (= (length record) 4)
-                                    (stringp (nth 0 record)) (stringp (nth 1 record))
-                                    (file-name-absolute-p (nth 0 record))
-                                    (file-name-absolute-p (nth 1 record))
-                                    (zr-shadowfile--async-value-p (nth 2 record))
-                                    (or (null (nth 3 record))
-                                        (and (numberp (nth 2 record))
-                                             (numberp (nth 3 record))
-                                             (zr-shadowfile--async-value-p (nth 3 record))))))
-                             copies))
-        (user-error "Invalid pending-copy file: %s" zr-shadowfile--state-file))
-      (dolist (record copies)
-        (pcase-let ((`(,source ,destination ,async ,deadline) record))
-          (let ((pair (cons source destination)))
-            (unless (gethash pair zr-shadowfile--pending)
-              (puthash pair (zr-shadowfile--make-task
-                             :revision (cl-incf zr-shadowfile--revision)
-                             :async async :deadline deadline)
-                       zr-shadowfile--pending)))))
-      (when imported (zr-shadowfile--write-pending)))))
+(defun zr-shadowfile--make-state ()
+  "Make a multisession object for this machine's shadow copy state."
+  (make-multisession :package "zr-shadowfile" :key (system-name)
+                     :initial-value '(:pending nil :copied nil)))
 
-(defun zr-shadowfile--write-pending ()
-  "Atomically save pending copies to the active local state file."
-  (when zr-shadowfile--state-file
-    (let ((temporary (make-temp-file
-                      (expand-file-name ".zr-shadowfile-"
-                                        (file-name-directory zr-shadowfile--state-file))))
-          (coding-system-for-write 'utf-8-unix)
-          (print-length nil) (print-level nil))
-      (unwind-protect
-          (progn
-            (with-temp-file temporary
-              (prin1 (zr-shadowfile--pending-records) (current-buffer))
-              (insert "\n"))
-            (rename-file temporary zr-shadowfile--state-file t))
-        (when (file-exists-p temporary) (delete-file temporary)))))
-  (setq zr-shadowfile--pending-dirty nil)
+(defun zr-shadowfile--read-state ()
+  "Read and merge pending tasks and successful versions from multisession."
+  (when zr-shadowfile--state
+    (let* ((multisession-directory zr-shadowfile--state-directory)
+           (state (multisession-value zr-shadowfile--state)))
+      (unless (and (proper-list-p state) (= (length state) 4)
+                   (eq (car state) :pending) (eq (nth 2 state) :copied))
+        (user-error "Invalid shadow copy state"))
+      (let ((copies (plist-get state :pending))
+            (copied (plist-get state :copied)))
+        (unless (and (proper-list-p copies)
+                     (cl-every (lambda (record)
+                                 (and (proper-list-p record) (= (length record) 5)
+                                      (stringp (nth 0 record)) (stringp (nth 1 record))
+                                      (file-name-absolute-p (nth 0 record))
+                                      (file-name-absolute-p (nth 1 record))
+                                      (zr-shadowfile--async-value-p (nth 2 record))
+                                      (or (null (nth 3 record))
+                                          (and (numberp (nth 2 record))
+                                               (numberp (nth 3 record))
+                                               (zr-shadowfile--async-value-p (nth 3 record))))
+                                      (or (null (nth 4 record))
+                                          (zr-shadowfile--fingerprint-p (nth 4 record)))))
+                               copies)
+                     (proper-list-p copied)
+                     (cl-every (lambda (record)
+                                 (and (proper-list-p record) (= (length record) 3)
+                                      (stringp (nth 0 record)) (stringp (nth 1 record))
+                                      (file-name-absolute-p (nth 0 record))
+                                      (file-name-absolute-p (nth 1 record))
+                                      (zr-shadowfile--fingerprint-p (nth 2 record))))
+                               copied))
+          (user-error "Invalid shadow copy state"))
+        (dolist (record copies)
+          (pcase-let ((`(,source ,destination ,async ,deadline ,fingerprint) record))
+            (let ((pair (cons source destination)))
+              (unless (gethash pair zr-shadowfile--pending)
+                (puthash pair (zr-shadowfile--make-task
+                               :revision (cl-incf zr-shadowfile--revision)
+                               :async async :deadline deadline :fingerprint fingerprint)
+                         zr-shadowfile--pending)))))
+        (dolist (record copied)
+          (pcase-let ((`(,source ,destination ,fingerprint) record))
+            (let ((pair (cons source destination)))
+              (unless (gethash pair zr-shadowfile--copied)
+                (puthash pair fingerprint zr-shadowfile--copied)))))))))
+
+(defun zr-shadowfile--write-state ()
+  "Persist pending tasks and successful versions together through multisession."
+  (when zr-shadowfile--state
+    (let ((multisession-directory zr-shadowfile--state-directory)
+          copied)
+      (maphash (lambda (pair fingerprint)
+                 (push (list (car pair) (cdr pair) fingerprint) copied))
+               zr-shadowfile--copied)
+      (setf (multisession-value zr-shadowfile--state)
+            (list :pending (zr-shadowfile--pending-records) :copied copied))))
+  (setq zr-shadowfile--state-dirty nil)
   (zr-shadowfile--schedule-pending))
 
 (defun zr-shadowfile--cancel-task-timer (task)
@@ -370,38 +414,53 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
               (zr-shadowfile--start-batch (list pair) t t))
           (error (message "Cannot start automatic copy: %s" (error-message-string err))))))))
 
-(defun zr-shadowfile--enqueue (file destination &optional async changed)
+(defun zr-shadowfile--enqueue (file destination &optional async changed force fingerprint)
   "Queue FILE to DESTINATION, returning 1 for a new task or 0 for a duplicate.
-ASYNC sets the new revision's copy policy.  CHANGED resets its save delay."
+ASYNC sets the copy policy.  CHANGED resets its save delay.  FORCE or CHANGED
+queues even a successfully copied version.  FINGERPRINT identifies FILE's
+observed version; otherwise inspect local files without connecting remotely."
   (let* ((pair (cons file destination))
          (existing (gethash pair zr-shadowfile--pending))
+         (fingerprint (or fingerprint
+                          (unless (file-remote-p file)
+                            (zr-shadowfile--fingerprint file))))
          (task (or existing (zr-shadowfile--make-task :async async)))
          (ready (zr-shadowfile--task-ready task)))
-    (zr-shadowfile--cancel-task-timer task)
-    (unless (equal async (zr-shadowfile--task-async task))
-      (setf (zr-shadowfile--task-async task) async
-            (zr-shadowfile--task-deadline task) nil
-            (zr-shadowfile--task-ready task) nil)
-      (setq zr-shadowfile--pending-dirty t)
-      (when (and ready (not (numberp async)) zr-shadowfile--batch)
-        (setf (zr-shadowfile--batch-tasks zr-shadowfile--batch)
-              (cl-remove pair (zr-shadowfile--batch-tasks zr-shadowfile--batch) :test #'equal))))
-    (setf (zr-shadowfile--task-revision task) (cl-incf zr-shadowfile--revision)
-          (zr-shadowfile--task-buffer task) (current-buffer))
-    (when (and changed (numberp (zr-shadowfile--task-async task)))
-      (setf (zr-shadowfile--task-deadline task)
-            (+ (float-time) (zr-shadowfile--task-async task))
-            (zr-shadowfile--task-ready task) nil)
-      (setq zr-shadowfile--pending-dirty t))
-    (puthash pair task zr-shadowfile--pending)
-    (unless existing (setq zr-shadowfile--pending-dirty t))
-    (if existing 0 1)))
+    (if (and (not force) (not changed) fingerprint
+             (if existing
+                 (and (equal fingerprint (zr-shadowfile--task-fingerprint task))
+                      (equal async (zr-shadowfile--task-async task)))
+               (equal fingerprint (gethash pair zr-shadowfile--copied))))
+        0
+      (zr-shadowfile--cancel-task-timer task)
+      (unless (equal async (zr-shadowfile--task-async task))
+        (setf (zr-shadowfile--task-async task) async
+              (zr-shadowfile--task-deadline task) nil
+              (zr-shadowfile--task-ready task) nil)
+        (setq zr-shadowfile--state-dirty t)
+        (when (and ready (not (numberp async)) zr-shadowfile--batch)
+          (setf (zr-shadowfile--batch-tasks zr-shadowfile--batch)
+                (cl-remove pair (zr-shadowfile--batch-tasks zr-shadowfile--batch) :test #'equal))))
+      (unless (equal fingerprint (zr-shadowfile--task-fingerprint task))
+        (setf (zr-shadowfile--task-fingerprint task) fingerprint)
+        (setq zr-shadowfile--state-dirty t))
+      (setf (zr-shadowfile--task-revision task) (cl-incf zr-shadowfile--revision)
+            (zr-shadowfile--task-buffer task) (current-buffer))
+      (when (and changed (numberp (zr-shadowfile--task-async task)))
+        (setf (zr-shadowfile--task-deadline task)
+              (+ (float-time) (zr-shadowfile--task-async task))
+              (zr-shadowfile--task-ready task) nil)
+        (setq zr-shadowfile--state-dirty t))
+      (puthash pair task zr-shadowfile--pending)
+      (unless existing (setq zr-shadowfile--state-dirty t))
+      (if existing 0 1))))
 
-(defun zr-shadowfile--queue-file (file rules &optional changed)
+(defun zr-shadowfile--queue-file (file rules &optional changed force)
   "Queue FILE under RULES and return the number of new copies.
-CHANGED indicates a successful save, enabling automatic copy delays."
+CHANGED indicates a successful save, enabling automatic copy delays.
+FORCE queues successfully copied versions as well."
   (let ((before (hash-table-count zr-shadowfile--pending)))
-    (unless (or (equal file zr-shadowfile--state-file) (file-symlink-p file))
+    (unless (or (zr-shadowfile--storage-file-p file) (file-symlink-p file))
       (dolist (rule rules)
         (when-let* ((relative (zr-shadowfile--rule-relative-name file rule))
                     ((zr-shadowfile--included-p relative rule))
@@ -415,7 +474,7 @@ CHANGED indicates a successful save, enabling automatic copy delays."
            file (if (eq (plist-get rule :type) 'file)
                     (plist-get rule :destination)
                   (expand-file-name relative (plist-get rule :destination)))
-           (plist-get rule :async) changed))))
+           (plist-get rule :async) changed force (zr-shadowfile--fingerprint file)))))
     (- (hash-table-count zr-shadowfile--pending) before)))
 
 (defun zr-shadowfile--after-save ()
@@ -424,7 +483,7 @@ CHANGED indicates a successful save, enabling automatic copy delays."
     (condition-case err
         (let* ((file (zr-shadowfile--expand-path (buffer-file-name)))
                (count (zr-shadowfile--queue-file file (zr-shadowfile--rules) t)))
-          (when zr-shadowfile--pending-dirty (zr-shadowfile--write-pending))
+          (when zr-shadowfile--state-dirty (zr-shadowfile--write-state))
           (when (> count 0)
             (if (cl-some (lambda (pair)
                            (and (equal (car pair) file)
@@ -438,7 +497,7 @@ CHANGED indicates a successful save, enabling automatic copy delays."
 
 ;;;###autoload
 (defun zr-shadowfile-queue-file (file &optional destination)
-  "Queue FILE using the configured rules, or to the one-off DESTINATION.
+  "Force FILE into the queue using its rules, or the one-off DESTINATION.
 With a prefix argument, prompt for a destination filename.  A one-off task
 is independent of the rules.  Use `zr-shadowfile-copy-files' to copy it."
   (interactive
@@ -449,39 +508,64 @@ is independent of the rules.  Use `zr-shadowfile-copy-files' to copy it."
   (unless zr-shadowfile-mode (zr-shadowfile-mode 1))
   (let ((file (zr-shadowfile--expand-path file)))
     (unless (and (file-regular-p file) (not (file-symlink-p file))
-                 (not (equal file zr-shadowfile--state-file)))
+                 (not (zr-shadowfile--storage-file-p file)))
       (user-error "Not a copyable regular file: %s" file))
     (let ((count (if destination
                      (let ((target (zr-shadowfile--expand-path destination)))
                        (zr-shadowfile--check-file-target file target)
-                       (zr-shadowfile--enqueue file target))
-                   (zr-shadowfile--queue-file file (zr-shadowfile--rules)))))
-      (zr-shadowfile--write-pending)
+                       (zr-shadowfile--enqueue file target nil nil t
+                                               (zr-shadowfile--fingerprint file)))
+                   (zr-shadowfile--queue-file file (zr-shadowfile--rules) nil t))))
+      (zr-shadowfile--write-state)
       (message "Queued %d copies; use C-x 4 s to copy" count)
       count)))
 
 ;;;###autoload
-(defun zr-shadowfile-queue-directory (directory)
-  "Queue existing regular files below DIRECTORY using the configured rules.
+(defun zr-shadowfile-queue-directory (directory &optional force)
+  "Queue new and changed regular files below DIRECTORY using the rules.
+Compare source modification times and sizes with successful copy records.
+With a prefix argument FORCE, queue all matching files, including unchanged
+versions.  Destinations are not inspected; force a copy to repair externally
+changed or deleted destinations.  Asynchronous remote sources have no
+verified fingerprint and are conservatively queued again.
 Preserve relative paths, prune excluded directories and skip symbolic links.
 Use `zr-shadowfile-copy-files' or C-x 4 s to perform the queued copies."
-  (interactive (list (read-directory-name "Queue copy directory: " (expand-file-name "~/"))))
+  (interactive (list (read-directory-name "Queue copy directory: " (expand-file-name "~/"))
+                     current-prefix-arg))
   (unless zr-shadowfile-mode (zr-shadowfile-mode 1))
   (let ((directory (file-name-as-directory (zr-shadowfile--expand-path directory)))
         (rules (zr-shadowfile--rules))
         (before (hash-table-count zr-shadowfile--pending)))
     (unless (file-directory-p directory) (user-error "Not a directory: %s" directory))
     (unwind-protect
-        (when (zr-shadowfile--directory-allowed-p directory rules)
-          (dolist (file (directory-files-recursively
-                        directory "." nil
-                        (lambda (subdirectory)
-                          (zr-shadowfile--directory-allowed-p subdirectory rules))))
-            (zr-shadowfile--queue-file file rules)))
-      (zr-shadowfile--write-pending))
+        (zr-shadowfile--scan-directory directory rules force)
+      (when (or force zr-shadowfile--state-dirty) (zr-shadowfile--write-state)))
     (let ((count (- (hash-table-count zr-shadowfile--pending) before)))
       (message "Queued %d copies; use C-x 4 s to copy" count)
       count)))
+
+(defun zr-shadowfile--scan-directory (directory rules &optional force)
+  "Incrementally queue files below DIRECTORY under RULES, honoring FORCE."
+  (when (and (not (file-symlink-p (directory-file-name directory)))
+             (not (zr-shadowfile--storage-file-p directory))
+             (zr-shadowfile--directory-allowed-p directory rules))
+    (dolist (file (directory-files-recursively
+                  directory "." nil
+                  (lambda (subdirectory)
+                    (and (not (zr-shadowfile--storage-file-p subdirectory))
+                         (zr-shadowfile--directory-allowed-p subdirectory rules)))))
+      (zr-shadowfile--queue-file file rules nil force))))
+
+(defun zr-shadowfile--queue-on-enable (rules)
+  "Scan only RULES that opt into queuing when the mode is enabled."
+  (let* ((rules (cl-remove-if-not (lambda (rule) (plist-get rule :queue-on-enable)) rules))
+         (sources (delete-dups (mapcar (lambda (rule) (plist-get rule :source)) rules))))
+    (dolist (source sources)
+      (condition-case err
+          (if (directory-name-p source)
+              (when (file-directory-p source) (zr-shadowfile--scan-directory source rules))
+            (zr-shadowfile--queue-file source rules))
+        (error (message "Cannot scan copy source %s: %s" source (error-message-string err)))))))
 
 (defun zr-shadowfile--discard (pair revision)
   "Discard PAIR only if its pending revision still equals REVISION."
@@ -489,7 +573,7 @@ Use `zr-shadowfile-copy-files' or C-x 4 s to perform the queued copies."
               ((eql revision (zr-shadowfile--task-revision task))))
     (zr-shadowfile--cancel-task-timer task)
     (remhash pair zr-shadowfile--pending)
-    (setq zr-shadowfile--pending-dirty t)))
+    (setq zr-shadowfile--state-dirty t)))
 
 (defun zr-shadowfile--source-exists-p (pair)
   "Return whether PAIR's source exists, discarding the task if missing.
@@ -501,6 +585,20 @@ If checking fails, report the error and retain the task for a later retry."
           (zr-shadowfile--discard pair revision)
           nil)
       (error (message "Cannot check source %s: %s" (car pair) (error-message-string err)) nil))))
+
+(defun zr-shadowfile--prune-missing-sources ()
+  "Prune missing local sources without connecting to remote sources.
+Keep tasks and successful versions when checking a source signals an error."
+  (dolist (table (list zr-shadowfile--pending zr-shadowfile--copied))
+    (maphash
+     (lambda (pair value)
+       (when (and (not (file-remote-p (car pair)))
+                  (condition-case nil (not (file-exists-p (car pair))) (error nil)))
+         (if (eq table zr-shadowfile--pending)
+             (zr-shadowfile--discard pair (zr-shadowfile--task-revision value))
+           (remhash pair table)
+           (setq zr-shadowfile--state-dirty t))))
+     table)))
 
 (defun zr-shadowfile--webdav-copy-p (pair)
   "Whether PAIR can use the asynchronous local/WebDAV copier."
@@ -534,7 +632,40 @@ If checking fails, report the error and retain the task for a later retry."
   (make-directory (file-name-directory (cdr pair)) t)
   (copy-file (car pair) (cdr pair) t))
 
-(defun zr-shadowfile--complete-copy (batch job success error &optional automatic)
+(defun zr-shadowfile--record-success (pair revision fingerprint automatic)
+  "Record PAIR's copied FINGERPRINT and retain any newer source version.
+REVISION identifies the completed task.  AUTOMATIC preserves its save delay.
+Return non-nil when the batch can continue without retrying a failed check."
+  (setq zr-shadowfile--state-dirty t)
+  (if (not fingerprint)
+      ;; An asynchronous remote copy must not make synchronous source
+      ;; requests.  Without a verified version, the next scan queues again.
+      (progn
+        (remhash pair zr-shadowfile--copied)
+        (zr-shadowfile--discard pair revision)
+        t)
+    (puthash pair fingerprint zr-shadowfile--copied)
+    (condition-case err
+        (let ((current (zr-shadowfile--fingerprint (car pair)))
+              (task (gethash pair zr-shadowfile--pending)))
+          (cond
+           ((not current)
+            (remhash pair zr-shadowfile--copied)
+            (zr-shadowfile--discard pair revision))
+           ((and task (not (equal current fingerprint))
+                 (or (eql revision (zr-shadowfile--task-revision task))
+                     (not (equal current (zr-shadowfile--task-fingerprint task)))))
+            (let ((buffer (zr-shadowfile--task-buffer task)))
+              (zr-shadowfile--enqueue (car pair) (cdr pair)
+                                      (zr-shadowfile--task-async task) automatic t current)
+              (setf (zr-shadowfile--task-buffer task) buffer)))
+           (t (zr-shadowfile--discard pair revision)))
+          t)
+      (error (message "Cannot check copied source %s: %s"
+                      (car pair) (error-message-string err))
+             nil))))
+
+(defun zr-shadowfile--complete-copy (batch job success error &optional automatic fingerprint)
   "Record JOB's SUCCESS or ERROR only while it belongs to active BATCH."
   (when (and (eq batch zr-shadowfile--batch)
              (eq job (zr-shadowfile--batch-job batch)))
@@ -551,20 +682,23 @@ If checking fails, report the error and retain the task for a later retry."
       (when success (cl-incf (zr-shadowfile--batch-copied batch)))
       (cond
        ((or success missing)
-        (zr-shadowfile--discard pair revision)
-        ;; An approved target saved again during copying needs another pass.
-        (when-let* ((task (gethash pair zr-shadowfile--pending))
-                    ((or (not automatic)
-                         (and (numberp (zr-shadowfile--task-async task))
-                              (zr-shadowfile--task-deadline task))))
-                    ((or (not (zr-shadowfile--task-deadline task))
-                         (<= (zr-shadowfile--task-deadline task) (float-time)))))
-          (zr-shadowfile--queue-copy batch pair)))
+        (when (if success
+                  (zr-shadowfile--record-success pair revision fingerprint automatic)
+                (zr-shadowfile--discard pair revision)
+                t)
+          ;; An approved target changed during copying needs another pass.
+          (when-let* ((task (gethash pair zr-shadowfile--pending))
+                      ((or (not automatic)
+                           (and (numberp (zr-shadowfile--task-async task))
+                                (zr-shadowfile--task-deadline task))))
+                      ((or (not (zr-shadowfile--task-deadline task))
+                           (<= (zr-shadowfile--task-deadline task) (float-time)))))
+            (zr-shadowfile--queue-copy batch pair))))
        (error
         (push job (zr-shadowfile--batch-failed batch))
         (message "Cannot copy %s: %s" (cdr pair) (error-message-string error))))
-      (when zr-shadowfile--pending-dirty
-        (condition-case err (zr-shadowfile--write-pending)
+      (when zr-shadowfile--state-dirty
+        (condition-case err (zr-shadowfile--write-state)
           (error (message "Cannot save pending copies: %s" (error-message-string err))))))))
 
 (defun zr-shadowfile--schedule-next (batch)
@@ -592,7 +726,8 @@ If checking fails, report the error and retain the task for a later retry."
                        (or (not (zr-shadowfile--task-deadline task))
                            (<= (zr-shadowfile--task-deadline task) (float-time))))
               (let ((job (cons pair (zr-shadowfile--task-revision task)))
-                    (automatic (not (null (zr-shadowfile--task-deadline task)))))
+                    (automatic (not (null (zr-shadowfile--task-deadline task))))
+                    fingerprint)
                 (setf (zr-shadowfile--batch-job batch) job)
                 (condition-case err
                     (progn
@@ -600,8 +735,12 @@ If checking fails, report the error and retain the task for a later retry."
                       (when (zr-shadowfile--task-deadline task)
                         (setf (zr-shadowfile--task-deadline task) nil
                               (zr-shadowfile--task-ready task) nil)
-                        (setq zr-shadowfile--pending-dirty t))
-                      (when zr-shadowfile--pending-dirty (zr-shadowfile--write-pending))
+                        (setq zr-shadowfile--state-dirty t))
+                      (when zr-shadowfile--state-dirty (zr-shadowfile--write-state))
+                      (setq fingerprint
+                            (unless (and (zr-shadowfile--async-copy-p pair)
+                                         (file-remote-p (car pair)))
+                              (zr-shadowfile--fingerprint (car pair))))
                       (if (zr-shadowfile--async-copy-p pair)
                           (progn
                             (require 'zr-tramp-webdav)
@@ -615,12 +754,13 @@ If checking fails, report the error and retain the task for a later retry."
                                      (zr-tramp-webdav-copy-file-async
                                       (car pair) (cdr pair)
                                       (lambda (success error)
-                                        (zr-shadowfile--complete-copy batch job success error automatic)
+                                        (zr-shadowfile--complete-copy batch job success error
+                                                                      automatic fingerprint)
                                         (zr-shadowfile--schedule-next batch))))))
                               (when (eq job (zr-shadowfile--batch-job batch))
                                 (setf (zr-shadowfile--batch-cancel batch) cancel))))
                         (zr-shadowfile--copy-file pair)
-                        (zr-shadowfile--complete-copy batch job t nil automatic)))
+                        (zr-shadowfile--complete-copy batch job t nil automatic fingerprint)))
                   (error (zr-shadowfile--complete-copy batch job nil err automatic)))))))
       (quit (zr-shadowfile--stop-batch) (signal (car err) (cdr err))))
     (when (and (eq batch zr-shadowfile--batch)
@@ -673,11 +813,11 @@ AUTOMATIC accepts only tasks whose saved deadlines have elapsed."
                (when (zr-shadowfile--task-deadline task)
                  (setf (zr-shadowfile--task-deadline task) nil
                        (zr-shadowfile--task-ready task) nil)
-                 (setq zr-shadowfile--pending-dirty t))
+                 (setq zr-shadowfile--state-dirty t))
                (setf (zr-shadowfile--task-buffer task) (current-buffer))))
            t)
          copies '("file" "files" "copy"))
-      (zr-shadowfile--write-pending))
+      (zr-shadowfile--write-state))
     (let ((batch (or zr-shadowfile--batch
                      (zr-shadowfile--make-batch :buffer (current-buffer)))))
       (dolist (pair (nreverse selected)) (zr-shadowfile--queue-copy batch pair))
@@ -735,7 +875,7 @@ With a prefix argument ALL, cancel every pending copy."
            (when-let* ((task (gethash pair zr-shadowfile--pending)))
              (zr-shadowfile--cancel-task-timer task))
            (remhash pair zr-shadowfile--pending)
-           (setq zr-shadowfile--pending-dirty t)
+           (setq zr-shadowfile--state-dirty t)
            (when-let* ((batch zr-shadowfile--batch))
              (setf (zr-shadowfile--batch-tasks batch)
                    (cl-remove pair (zr-shadowfile--batch-tasks batch) :test #'equal))
@@ -747,7 +887,7 @@ With a prefix argument ALL, cancel every pending copy."
              (zr-shadowfile--schedule-next batch))
            (cl-incf cancelled) t)
          (zr-shadowfile--pending-copies) '("copy" "copies" "cancel"))
-      (zr-shadowfile--write-pending))
+      (zr-shadowfile--write-state))
     (when (and zr-shadowfile--batch
                (not (zr-shadowfile--batch-tasks zr-shadowfile--batch))
                (not (zr-shadowfile--batch-job zr-shadowfile--batch)))
@@ -762,7 +902,7 @@ With a prefix argument ALL, cancel every pending copy."
           (zr-shadowfile--cancel-timers)
           (setq proceed
                 (if (not zr-shadowfile-copy-on-exit)
-                    (progn (zr-shadowfile--stop-batch) (zr-shadowfile--write-pending) t)
+                    (progn (zr-shadowfile--stop-batch) (zr-shadowfile--write-state) t)
                   (unless (and (numberp zr-shadowfile-exit-timeout)
                                (> zr-shadowfile-exit-timeout 0))
                     (user-error "Exit copy timeout must be positive"))
@@ -783,7 +923,7 @@ With a prefix argument ALL, cancel every pending copy."
                                            (zr-shadowfile--pending-copies)))
                                   ((> timeout 0)))
                         (zr-shadowfile-wait (zr-shadowfile--start-batch copies nil) timeout)))
-                    (zr-shadowfile--write-pending)
+                    (zr-shadowfile--write-state)
                     (or (zerop (hash-table-count zr-shadowfile--pending))
                         (yes-or-no-p
                          (format "%d copies remain pending.  Exit Emacs anyway? "
@@ -798,24 +938,30 @@ With a prefix argument ALL, cancel every pending copy."
         (progn
           (zr-shadowfile--cancel-timers)
           (zr-shadowfile--stop-batch)
-          (zr-shadowfile--write-pending))
+          (zr-shadowfile--write-state))
       (zr-shadowfile--unlock-state-file))))
 
 (defun zr-shadowfile--unlock-state-file ()
-  "Release the active local state file only if this Emacs owns its lock."
-  (when (and zr-shadowfile--state-file (not (file-remote-p zr-shadowfile--state-file))
-             (eq t (file-locked-p zr-shadowfile--state-file)))
-    (unlock-file zr-shadowfile--state-file)))
+  "Release the multisession writer lock only if this Emacs owns it."
+  (when (and zr-shadowfile--state-lock-file
+             (eq t (file-locked-p zr-shadowfile--state-lock-file)))
+    (unlock-file zr-shadowfile--state-lock-file)))
 
 (defun zr-shadowfile--disable ()
-  "Remove this mode's hooks and release its local state file."
-  (zr-shadowfile--cancel-timers)
-  (zr-shadowfile--stop-batch)
-  (remove-hook 'after-save-hook #'zr-shadowfile--after-save)
-  (remove-hook 'kill-emacs-query-functions #'zr-shadowfile--query-exit)
-  (remove-hook 'kill-emacs-hook #'zr-shadowfile--kill-emacs)
-  (zr-shadowfile--unlock-state-file)
-  (setq zr-shadowfile--active nil zr-shadowfile--state-file nil))
+  "Stop this mode, flush state, remove its hooks, and release its writer lock."
+  (let ((zr-shadowfile--inhibit-automatic t))
+    (unwind-protect
+        (progn
+          (zr-shadowfile--cancel-timers)
+          (zr-shadowfile--stop-batch)
+          (when (and zr-shadowfile--active zr-shadowfile--state-dirty)
+            (zr-shadowfile--write-state)))
+      (remove-hook 'after-save-hook #'zr-shadowfile--after-save)
+      (remove-hook 'kill-emacs-query-functions #'zr-shadowfile--query-exit)
+      (remove-hook 'kill-emacs-hook #'zr-shadowfile--kill-emacs)
+      (zr-shadowfile--unlock-state-file)
+      (setq zr-shadowfile--active nil zr-shadowfile--state nil
+            zr-shadowfile--state-directory nil zr-shadowfile--state-lock-file nil))))
 
 ;;;###autoload
 (define-minor-mode zr-shadowfile-mode
@@ -823,6 +969,10 @@ With a prefix argument ALL, cancel every pending copy."
 Successful saves queue and persist tasks.  C-x 4 s copies their saved disk
 bytes synchronously unless :async opts into background local/WebDAV copying.
 Numeric :async settings automatically copy after the last save's delay.
+Rules with :queue-on-enable t also scan their sources incrementally on
+activation; the default does not scan.  Pending tasks and successful source
+versions persist through multisession unless `zr-shadowfile-persist-state'
+is nil.  Directory scans compare modification times and sizes.
 Exiting offers and waits for copies when `zr-shadowfile-copy-on-exit' is set,
 asking if any remain pending.  Disabling stops copies and timers,
 retaining pending tasks."
@@ -834,19 +984,26 @@ retaining pending tasks."
   (if zr-shadowfile-mode
       (unless zr-shadowfile--active
         (condition-case err
-            (progn
-              (zr-shadowfile--rules)
-              (setq zr-shadowfile--state-file
-                    (and zr-shadowfile-pending-file
-                         (zr-shadowfile--expand-path zr-shadowfile-pending-file)))
-              (when zr-shadowfile--state-file
-                (when (file-remote-p zr-shadowfile--state-file)
-                  (user-error "Pending-copy file must be local"))
-                (make-directory (file-name-directory zr-shadowfile--state-file) t)
-                (when (stringp (file-locked-p zr-shadowfile--state-file))
-                  (user-error "Pending-copy file is locked by another Emacs"))
-                (lock-file zr-shadowfile--state-file))
-              (zr-shadowfile--read-pending)
+            (let ((rules (zr-shadowfile--rules)))
+              (when (and zr-shadowfile-persist-state user-init-file)
+                (setq zr-shadowfile--state-directory
+                      (file-name-as-directory
+                       (zr-shadowfile--expand-path multisession-directory)))
+                (when (file-remote-p zr-shadowfile--state-directory)
+                  (user-error "Shadow copy multisession storage must be local"))
+                (make-directory zr-shadowfile--state-directory t)
+                (setq zr-shadowfile--state-lock-file
+                      (expand-file-name
+                       (concat "zr-shadowfile-" (secure-hash 'sha256 (system-name)) ".lock")
+                       zr-shadowfile--state-directory))
+                (when (stringp (file-locked-p zr-shadowfile--state-lock-file))
+                  (user-error "Shadow copy state is locked by another Emacs"))
+                (let ((create-lockfiles t)) (lock-file zr-shadowfile--state-lock-file))
+                (setq zr-shadowfile--state (zr-shadowfile--make-state)))
+              (zr-shadowfile--read-state)
+              (zr-shadowfile--prune-missing-sources)
+              (zr-shadowfile--queue-on-enable rules)
+              (when zr-shadowfile--state-dirty (zr-shadowfile--write-state))
               (add-hook 'after-save-hook #'zr-shadowfile--after-save)
               (add-hook 'kill-emacs-query-functions #'zr-shadowfile--query-exit)
               (add-hook 'kill-emacs-hook #'zr-shadowfile--kill-emacs)
