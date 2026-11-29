@@ -14,8 +14,8 @@
 ;; `:include' matches relative file paths.  `:exclude' matches relative
 ;; paths and their ancestor directories, so excluding a directory also
 ;; excludes files subsequently saved below it.  Scans skip symbolic links.
-;; `:vc-only t' additionally requires source files to be registered with an
-;; Emacs VC backend, such as Git.  This filter is optional for each rule.
+;; `:project-only t' restricts a rule to files returned by `project-files'.
+;; Project-only scans use that list directly instead of walking the project tree.
 ;;
 ;; `zr-shadowfile-queue-directory' queues new and changed files by comparing
 ;; source modification times and sizes with successful copies.  A prefix
@@ -42,7 +42,7 @@
 
 (require 'cl-lib)
 (require 'multisession)
-(require 'vc)
+(require 'project)
 
 (declare-function zr-tramp-webdav-copy-file-async "zr-tramp-webdav")
 
@@ -73,10 +73,15 @@ queuing new and changed files without starting automatic copies.  The
 default nil only restores pending tasks.  Unavailable sources are reported
 and skipped without preventing activation.  Remote scans may connect.
 
-:vc-only t restricts a rule to source files registered with an Emacs VC
-backend, such as Git.  Files added to Git's index qualify even before their
-first commit; untracked and ignored files do not.  The default nil allows
-files without version control.  Registration is checked when queuing.
+:project-only t restricts a rule to source files returned by `project-files'.
+For Git projects this includes tracked files and, by default, untracked
+files that are not ignored.  The list follows project.el settings such as
+`project-vc-include-untracked' and `project-vc-ignores'.  Files outside a
+recognized project do not qualify.  The default nil leaves project membership
+unrestricted.
+Project membership is checked when queuing, including after saves.
+Scans outside a project discover projects below the requested directory.
+Use project file lists directly when all applicable rules are project-only.
 
 :include matches a file's relative path.  :exclude matches that path and
 each ancestor directory, without trailing slashes.  Excluded directories
@@ -93,7 +98,7 @@ Another save or queue request uses the matching rule's current :async setting."
                        ((:source file) (:destination file)
                         (:async (choice (const nil) (const t) number))
                         (:queue-on-enable boolean)
-                        (:vc-only boolean)
+                        (:project-only boolean)
                         (:include (choice (const nil) regexp))
                         (:exclude (choice (const nil) regexp)))))
   :group 'zr-shadowfile)
@@ -139,6 +144,8 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
 (defvar zr-shadowfile--revision 0)
 (defvar zr-shadowfile--batch nil)
 (defvar zr-shadowfile--inhibit-automatic nil)
+(defvar zr-shadowfile--project-files-cache nil
+  "Project file indices reused during one queue operation or directory scan.")
 
 (cl-defstruct (zr-shadowfile--task (:constructor zr-shadowfile--make-task))
   revision async deadline fingerprint timer timer-token ready buffer)
@@ -196,7 +203,7 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
      (let (keys)
        (cl-loop for (key value) on rule by #'cddr do
                 (unless (and (memq key '(:source :destination :async :queue-on-enable
-                                        :vc-only :include :exclude))
+                                        :project-only :include :exclude))
                              (not (memq key keys)))
                   (user-error "Invalid or repeated copy rule option: %S" key))
                 (push key keys)
@@ -204,7 +211,7 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
                  ((eq key :async)
                   (unless (zr-shadowfile--async-value-p value)
                     (user-error "Copy rule :async must be nil, t, or nonnegative seconds")))
-                 ((memq key '(:vc-only :queue-on-enable))
+                 ((memq key '(:project-only :queue-on-enable))
                   (unless (memq value '(nil t))
                     (user-error "Copy rule %S must be nil or t" key)))
                  ((memq key '(:source :destination))
@@ -230,7 +237,7 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
        (list :type type :source source :destination destination
              :async (plist-get rule :async)
              :queue-on-enable (plist-get rule :queue-on-enable)
-             :vc-only (plist-get rule :vc-only)
+             :project-only (plist-get rule :project-only)
              :include (plist-get rule :include) :exclude (plist-get rule :exclude))))
    zr-shadowfile-rules))
 
@@ -263,6 +270,28 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
                 (let ((case-fold-search (file-name-case-insensitive-p source)))
                   (not (zr-shadowfile--excluded-p relative (plist-get rule :exclude))))))))
    rules))
+
+(defun zr-shadowfile--file-name-key (file)
+  "Return FILE's hash key, respecting the filesystem's case rules."
+  (if (file-name-case-insensitive-p file) (downcase file) file))
+
+(defun zr-shadowfile--project-files (directory)
+  "Return a project file index covering DIRECTORY, or nil without a project.
+Reuse the first listing obtained for each project during a scan."
+  (when-let* ((project (project-current nil directory)))
+    (let ((key (zr-shadowfile--file-name-key (project-root project))))
+      (or (and zr-shadowfile--project-files-cache
+               (gethash key zr-shadowfile--project-files-cache))
+          (let ((files (make-hash-table :test #'equal))
+                (default-directory directory)
+                (project-files-relative-names nil))
+            (dolist (file (project-files project (list directory)))
+              (setq file (expand-file-name file directory))
+              (when (zr-shadowfile--relative-name file directory)
+                (puthash (zr-shadowfile--file-name-key file) file files)))
+            (when zr-shadowfile--project-files-cache
+              (puthash key files zr-shadowfile--project-files-cache))
+            files)))))
 
 (defun zr-shadowfile--pending-copies ()
   "Return a snapshot of pending copies."
@@ -459,7 +488,9 @@ observed version; otherwise inspect local files without connecting remotely."
   "Queue FILE under RULES and return the number of new copies.
 CHANGED indicates a successful save, enabling automatic copy delays.
 FORCE queues successfully copied versions as well."
-  (let ((before (hash-table-count zr-shadowfile--pending)))
+  (let ((before (hash-table-count zr-shadowfile--pending))
+        (zr-shadowfile--project-files-cache
+         (or zr-shadowfile--project-files-cache (make-hash-table :test #'equal))))
     (unless (or (zr-shadowfile--storage-file-p file) (file-symlink-p file))
       (dolist (rule rules)
         (when-let* ((relative (zr-shadowfile--rule-relative-name file rule))
@@ -469,7 +500,10 @@ FORCE queues successfully copied versions as well."
                       file (if (eq (plist-get rule :type) 'file)
                                (file-name-directory (plist-get rule :source))
                              (plist-get rule :source))))
-                    ((or (not (plist-get rule :vc-only)) (vc-registered file))))
+                    ((or (not (plist-get rule :project-only))
+                         (when-let* ((files (zr-shadowfile--project-files
+                                            (file-name-directory file))))
+                           (gethash (zr-shadowfile--file-name-key file) files)))))
           (zr-shadowfile--enqueue
            file (if (eq (plist-get rule :type) 'file)
                     (plist-get rule :destination)
@@ -529,6 +563,7 @@ versions.  Destinations are not inspected; force a copy to repair externally
 changed or deleted destinations.  Asynchronous remote sources have no
 verified fingerprint and are conservatively queued again.
 Preserve relative paths, prune excluded directories and skip symbolic links.
+Project-only rules use project file lists when a project is found.
 Use `zr-shadowfile-copy-files' or C-x 4 s to perform the queued copies."
   (interactive (list (read-directory-name "Queue copy directory: " (expand-file-name "~/"))
                      current-prefix-arg))
@@ -544,17 +579,37 @@ Use `zr-shadowfile-copy-files' or C-x 4 s to perform the queued copies."
       (message "Queued %d copies; use C-x 4 s to copy" count)
       count)))
 
+(defun zr-shadowfile--scan-file-p (file directory)
+  "Whether FILE is below DIRECTORY without symbolic links in its path."
+  (when (zr-shadowfile--relative-name file directory)
+    (let ((path file))
+      (while (and path (not (file-symlink-p (directory-file-name path))))
+        (setq path (unless (equal (zr-shadowfile--relative-name path directory) ".")
+                     (file-name-directory (directory-file-name path)))))
+      (null path))))
+
 (defun zr-shadowfile--scan-directory (directory rules &optional force)
   "Incrementally queue files below DIRECTORY under RULES, honoring FORCE."
   (when (and (not (file-symlink-p (directory-file-name directory)))
-             (not (zr-shadowfile--storage-file-p directory))
-             (zr-shadowfile--directory-allowed-p directory rules))
-    (dolist (file (directory-files-recursively
-                  directory "." nil
-                  (lambda (subdirectory)
-                    (and (not (zr-shadowfile--storage-file-p subdirectory))
-                         (zr-shadowfile--directory-allowed-p subdirectory rules)))))
-      (zr-shadowfile--queue-file file rules nil force))))
+             (not (zr-shadowfile--storage-file-p directory)))
+    (let ((rules (cl-remove-if-not
+                  (lambda (rule)
+                    (zr-shadowfile--directory-allowed-p directory (list rule)))
+                  rules))
+          (zr-shadowfile--project-files-cache
+           (or zr-shadowfile--project-files-cache (make-hash-table :test #'equal))))
+      (when rules
+        (let ((files (and (cl-some (lambda (rule) (plist-get rule :project-only)) rules)
+                          (zr-shadowfile--project-files directory))))
+          (if (and files (cl-every (lambda (rule) (plist-get rule :project-only)) rules))
+              (maphash (lambda (_key file)
+                         (when (zr-shadowfile--scan-file-p file directory)
+                           (zr-shadowfile--queue-file file rules nil force)))
+                       files)
+            (dolist (file (directory-files directory t directory-files-no-dot-files-regexp t))
+              (if (file-directory-p file)
+                  (zr-shadowfile--scan-directory (file-name-as-directory file) rules force)
+                (zr-shadowfile--queue-file file rules nil force)))))))))
 
 (defun zr-shadowfile--queue-on-enable (rules)
   "Scan only RULES that opt into queuing when the mode is enabled."

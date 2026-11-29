@@ -153,10 +153,13 @@ Windows 盘符、UNC 路径以及 TRAMP 远程路径。例如将 Windows 的 `~/
 数值规则的新版本继续按保存时间延迟。程序调用 `zr-shadowfile-copy-files`
 返回批次，可传给 `zr-shadowfile-wait` 获取成功复制数。
 
-规则可设置 `:vc-only t`，仅将 Emacs VC 管理的文件入队。例如 Git 中已跟踪
-或已执行 `git add` 的文件可同步，未跟踪和被忽略的文件会跳过。未设置或设为
-`nil` 时不限制版本控制状态；此选项可与 `:include`、`:exclude` 组合，也适用于
-单文件规则。VC 状态在入队时重新检查，外部执行 `git add` 后再次保存或入队即可。
+规则可设置 `:project-only t`，仅将 `project-files` 返回的项目文件入队。
+Git 项目默认包含已跟踪文件和未被忽略的未跟踪文件，列表中没有 `.git` 元数据；
+文件列表遵循 `project-vc-include-untracked`、`project-vc-ignores` 等项目设置。
+项目外的文件会跳过；未设置或设为 `nil` 时不限制项目归属。此选项可与
+`:include`、`:exclude` 组合，也适用于单文件规则；保存或手动入队时重新获取
+项目文件列表。扫描项目外的上层目录时会发现其中的项目；只适用项目规则时直接使用
+项目文件列表，无需遍历 `.git` 目录，同一次扫描中复用各项目的列表。
 
 只选一个文件时，用 `M-x zr-shadowfile-queue-file` 按规则强制入队，即使该版本
 已经成功复制；加前缀参数
