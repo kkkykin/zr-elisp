@@ -107,7 +107,8 @@ Another save or queue request uses the matching rule's current :async setting."
   "Whether pending tasks and successful copy versions persist across sessions.
 Storage follows `multisession-storage' and `multisession-directory', using
 a separate key for this machine.  Only one Emacs may write this state at a
-time.  Without an init file, multisession keeps values in memory.
+time.  On Windows, activation briefly waits for an exiting writer to
+release its lock.  Without an init file, multisession keeps values in memory.
 Changes take effect when the mode is reenabled."
   :type 'boolean
   :group 'zr-shadowfile)
@@ -996,6 +997,27 @@ With a prefix argument ALL, cancel every pending copy."
           (zr-shadowfile--write-state))
       (zr-shadowfile--unlock-state-file))))
 
+(defun zr-shadowfile--lock-state-file ()
+  "Acquire the multisession writer lock, allowing a Windows restart to finish."
+  (let ((deadline (when (eq system-type 'windows-nt) (+ (float-time) 2))))
+    ;; Windows starts a new process before the old one has fully exited.
+    ;; Let `file-locked-p' clear a stale lock after the old process exits.
+    (while (stringp (file-locked-p zr-shadowfile--state-lock-file))
+      (unless (and deadline (< (float-time) deadline))
+        (user-error "Shadow copy state is locked by another Emacs"))
+      (sleep-for 0.05))
+    ;; `lock-file' checks ownership again while acquiring the lock.  A
+    ;; competing writer must not offer the usual edit-or-steal prompt.
+    (cl-letf (((symbol-function 'ask-user-about-lock)
+               (lambda (&rest _)
+                 (user-error "Shadow copy state is locked by another Emacs"))))
+      (let ((create-lockfiles t))
+        (lock-file zr-shadowfile--state-lock-file)))
+    ;; `lock-file' can silently ignore filesystem errors.
+    (unless (eq t (file-locked-p zr-shadowfile--state-lock-file))
+      (user-error "Cannot acquire shadow copy state lock: %s"
+                  zr-shadowfile--state-lock-file))))
+
 (defun zr-shadowfile--unlock-state-file ()
   "Release the multisession writer lock only if this Emacs owns it."
   (when (and zr-shadowfile--state-lock-file
@@ -1051,9 +1073,7 @@ retaining pending tasks."
                       (expand-file-name
                        (concat "zr-shadowfile-" (secure-hash 'sha256 (system-name)) ".lock")
                        zr-shadowfile--state-directory))
-                (when (stringp (file-locked-p zr-shadowfile--state-lock-file))
-                  (user-error "Shadow copy state is locked by another Emacs"))
-                (let ((create-lockfiles t)) (lock-file zr-shadowfile--state-lock-file))
+                (zr-shadowfile--lock-state-file)
                 (setq zr-shadowfile--state (zr-shadowfile--make-state)))
               (zr-shadowfile--read-state)
               (zr-shadowfile--prune-missing-sources)
