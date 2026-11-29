@@ -170,6 +170,8 @@ Git 项目默认包含已跟踪文件和未被忽略的未跟踪文件，列表�
 到 `multisession`，执行中的任务也保留到成功确认。待办与成功复制记录一起写回，
 使用 `zr-shadowfile` 包名和本机 `system-name` 作为存储键，遵循
 `multisession-storage` 与 `multisession-directory` 设置；存储目录必须在本机。
+Windows 的主机名统一使用小写。启用时固定状态和锁所用的主机名，避免网络库
+加载前后 `system-name` 的大小写变化导致退出时无法释放锁。
 同一份状态只允许一个 Emacs 写入，停用或退出时释放锁。将
 `zr-shadowfile-persist-state` 设为 `nil` 可只保存在内存中；未加载 init 文件时，
 multisession 也只使用内存。扫描跳过自己的 multisession 存储目录。

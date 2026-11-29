@@ -29,6 +29,7 @@
             (zr-shadowfile--state nil)
             (zr-shadowfile--state-directory nil)
             (zr-shadowfile--state-lock-file nil)
+            (zr-shadowfile--state-system-name nil)
             (zr-shadowfile--active nil)
             (zr-shadowfile--revision 0)
             (zr-shadowfile--batch nil)
@@ -46,6 +47,12 @@
            (progn (zr-shadowfile-mode 1) ,@body)
          (zr-shadowfile-mode -1)
          (when multisession--db (sqlite-close multisession--db))))))
+
+(defmacro zr-shadowfile-test--with-system-name (name &rest body)
+  "Run BODY with NAME instead of Emacs's automatically refreshed hostname."
+  (declare (indent 1) (debug (form body)))
+  `(with-suppressed-warnings ((obsolete system-name))
+     (let ((system-name (copy-sequence ,name))) ,@body)))
 
 (defmacro zr-shadowfile-test--with-webdav (&rest body)
   "Run BODY against a real local WebDAV server, binding `remote-root'."
@@ -104,7 +111,8 @@
 (defun zr-shadowfile-test--storage-file ()
   "Return this fixture's files backend state filename."
   (expand-file-name (concat "files/zr-shadowfile/"
-                            (url-hexify-string (system-name)) ".value")
+                            (url-hexify-string (multisession--key (zr-shadowfile--make-state)))
+                            ".value")
                     multisession-directory))
 
 (defun zr-shadowfile-test--state ()
@@ -286,9 +294,80 @@
     (let ((create-lockfiles t))
       (zr-shadowfile-mode 1)
       (let ((lock zr-shadowfile--state-lock-file))
-        (should (eq (file-locked-p lock) t))
-        (zr-shadowfile-mode -1)
-        (should-not (file-locked-p lock))))))
+        (zr-shadowfile-test--with-system-name zr-shadowfile--state-system-name
+          (should (eq (file-locked-p lock) t))
+          (zr-shadowfile-mode -1)
+          (should-not (file-locked-p lock)))))))
+
+(ert-deftest zr-shadowfile-windows-machine-key-ignores-hostname-case ()
+  (let ((system-type 'windows-nt)
+        (zr-shadowfile--state-system-name nil))
+    (dolist (name '("KKSBOW" "kksbow"))
+      (zr-shadowfile-test--with-system-name name
+        (should (equal (zr-shadowfile--machine-key) "kksbow"))
+        (should (equal (multisession--key (zr-shadowfile--make-state)) "kksbow"))))))
+
+(ert-deftest zr-shadowfile-state-key-stays-fixed-after-hostname-changes ()
+  (zr-shadowfile-test--with-state
+    (zr-shadowfile-mode -1)
+    (zr-shadowfile-test--with-system-name "SHADOWFILE-HOST"
+      (zr-shadowfile-mode 1)
+      (let ((key (multisession--key zr-shadowfile--state)))
+        (setq system-name (downcase (system-name)))
+        (should (equal (multisession--key (zr-shadowfile--make-state)) key)))
+      (zr-shadowfile-mode -1)
+      (should-not zr-shadowfile--state-system-name))))
+
+(ert-deftest zr-shadowfile-shutdown-releases-lock-after-hostname-changes ()
+  (dolist (action '(disable kill))
+    (zr-shadowfile-test--with-state
+      (zr-shadowfile-mode -1)
+      (zr-shadowfile-test--with-system-name "SHADOWFILE-LOCK-HOST"
+        (zr-shadowfile-mode 1)
+        (let ((lock (make-lock-file-name zr-shadowfile--state-lock-file)))
+          (should (or (file-symlink-p lock) (file-exists-p lock)))
+          (setq system-name (downcase (system-name)))
+          (pcase action
+            ('disable (zr-shadowfile-mode -1))
+            ('kill (zr-shadowfile--kill-emacs)))
+          ;; A mismatched hostname prevents `file-locked-p' from reaping
+          ;; the old lock, even after its process exits.  Inspect it directly.
+          (should-not (file-symlink-p lock))
+          (should-not (file-exists-p lock)))))))
+
+(ert-deftest zr-shadowfile-windows-hostname-case-variants-share-writer-lock ()
+  (zr-shadowfile-test--with-state
+   (zr-shadowfile-mode -1)
+   (let ((machine-key (symbol-function 'zr-shadowfile--machine-key)))
+     (zr-shadowfile-test--with-system-name "SHADOWFILE-CASE-HOST"
+       ;; Apply Windows key semantics without changing native file APIs.
+       (cl-letf (((symbol-function 'zr-shadowfile--machine-key)
+                  (lambda ()
+                    (let ((system-type 'windows-nt)) (funcall machine-key)))))
+         (zr-shadowfile-mode 1)
+         (let ((lock zr-shadowfile--state-lock-file))
+           (with-temp-buffer
+             (let* ((program
+                     `(progn
+			(require 'zr-shadowfile)
+			(setq user-init-file ,user-init-file
+                              multisession-directory ,multisession-directory
+                              system-name (copy-sequence "shadowfile-case-host"))
+			(condition-case err
+                            (progn (zr-shadowfile-mode 1) (error "Another writer was admitted"))
+                          (user-error (princ (error-message-string err))))))
+                    (status (call-process
+                             (expand-file-name invocation-name invocation-directory)
+                             nil t nil "--batch" "-Q" "-L"
+                             (file-name-directory (locate-library "zr-shadowfile"))
+                             "--eval" (prin1-to-string program))))
+               (ert-info ((buffer-string))
+                 (should (eq status 0))
+                 (should (string-match-p "locked by another Emacs" (buffer-string))))))
+           (zr-shadowfile-mode -1)
+           (setq system-name (downcase (system-name)))
+           (zr-shadowfile-mode 1)
+           (should (equal zr-shadowfile--state-lock-file lock))))))))
 
 (ert-deftest zr-shadowfile-exit-and-restart-release-the-state-file-lock ()
   (dolist (restart '(nil t))
@@ -297,14 +376,20 @@
              (multisession-directory (expand-file-name "multisession/"))
              (multisession-storage 'files)
              (marker (expand-file-name "started"))
+             (completed (expand-file-name "completed"))
              (file (expand-file-name "notes.org"))
              (target (expand-file-name "copies/notes.org"))
              (lock (make-lock-file-name
                     (expand-file-name
-                     (concat "zr-shadowfile-" (secure-hash 'sha256 (system-name)) ".lock")
+                     (concat "zr-shadowfile-"
+                             (secure-hash 'sha256 (zr-shadowfile--machine-key)) ".lock")
                      multisession-directory)))
              (program
-              `(progn
+              `(let ((finish
+                      (lambda ()
+                        (when (or (file-exists-p ,lock) (file-symlink-p ,lock))
+                          (error "Pending-copy lock survived shutdown"))
+                        (write-region "Completed" nil ,completed nil 'silent))))
                  (require 'zr-shadowfile)
                  (setq user-init-file ,user-init-file
                        multisession-directory ,multisession-directory
@@ -315,14 +400,19 @@
                    (when (or (file-exists-p ,lock) (file-symlink-p ,lock))
                      (error "Pending-copy lock survived restart")))
                  (zr-shadowfile-mode 1)
+                 (setq system-name (if (equal (system-name) (downcase (system-name)))
+                                       (upcase (system-name))
+                                     (downcase (system-name))))
                  (if (file-exists-p ,marker)
                      (progn
                        (unless (gethash (cons ,file ,target) zr-shadowfile--pending)
                          (error "Pending copy was lost during restart"))
+                       (add-hook 'kill-emacs-hook finish 90)
                        (kill-emacs 0))
                    (write-region "Saved" nil ,file nil 'silent)
                    (zr-shadowfile-queue-file ,file ,target)
                    (write-region "Started" nil ,marker nil 'silent)
+                   ,@(unless restart '((add-hook 'kill-emacs-hook finish 90)))
                    ,(if restart '(restart-emacs) '(kill-emacs 0))))))
         (with-temp-buffer
           (let ((status (call-process
@@ -330,6 +420,12 @@
                          (file-name-directory (locate-library "zr-shadowfile"))
                          "--eval" (prin1-to-string program))))
             (ert-info ((buffer-string)) (should (eq status 0)))))
+        ;; On Windows the replacement is a separate process; the first
+        ;; process exiting does not imply that its replacement has finished.
+        (let ((deadline (+ (float-time) 5)))
+          (while (and (not (file-exists-p completed)) (< (float-time) deadline))
+            (accept-process-output nil 0.05)))
+        (should (file-exists-p completed))
         ;; Inspect the lock directly: `file-locked-p' would remove a dead
         ;; subprocess's stale lock and conceal the missing exit cleanup.
         (should-not (file-symlink-p lock))
@@ -365,7 +461,8 @@
 (ert-deftest zr-shadowfile-multisession-rejects-another-writer-with-lockfiles-disabled ()
   (zr-shadowfile-test--with-state
     (should-not create-lockfiles)
-    (should (eq (file-locked-p zr-shadowfile--state-lock-file) t))
+    (zr-shadowfile-test--with-system-name zr-shadowfile--state-system-name
+      (should (eq (file-locked-p zr-shadowfile--state-lock-file) t)))
     (with-temp-buffer
       (let* ((program
               `(progn

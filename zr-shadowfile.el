@@ -106,8 +106,9 @@ Another save or queue request uses the matching rule's current :async setting."
 (defcustom zr-shadowfile-persist-state t
   "Whether pending tasks and successful copy versions persist across sessions.
 Storage follows `multisession-storage' and `multisession-directory', using
-a separate key for this machine.  Only one Emacs may write this state at a
-time.  Without an init file, multisession keeps values in memory.
+a separate key for this machine, ignoring hostname case on Windows.
+Only one Emacs may write this state at a time.  Without an init file,
+multisession keeps values in memory.
 Changes take effect when the mode is reenabled."
   :type 'boolean
   :group 'zr-shadowfile)
@@ -136,6 +137,8 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
 (defvar zr-shadowfile--state nil)
 (defvar zr-shadowfile--state-directory nil)
 (defvar zr-shadowfile--state-lock-file nil)
+(defvar zr-shadowfile--state-system-name nil
+  "Machine name captured for the active state and its writer lock.")
 (defvar zr-shadowfile--pending (make-hash-table :test #'equal)
   "Pending task records, keyed by (SOURCE . DESTINATION).")
 (defvar zr-shadowfile--copied (make-hash-table :test #'equal)
@@ -328,9 +331,18 @@ Reuse the first listing obtained for each project during a scan."
              zr-shadowfile--pending)
     records))
 
+(defun zr-shadowfile--machine-key ()
+  "Return this machine's storage key, folding hostname case on Windows."
+  (let ((name (system-name)))
+    ;; A separate string also prevents Emacs from refreshing its cached
+    ;; hostname when this value is bound to `system-name' for locking.
+    (copy-sequence (if (eq system-type 'windows-nt) (downcase name) name))))
+
 (defun zr-shadowfile--make-state ()
   "Make a multisession object for this machine's shadow copy state."
-  (make-multisession :package "zr-shadowfile" :key (system-name)
+  (make-multisession :package "zr-shadowfile"
+                     :key (or zr-shadowfile--state-system-name
+                              (zr-shadowfile--machine-key))
                      :initial-value '(:pending nil :copied nil)))
 
 (defun zr-shadowfile--read-state ()
@@ -998,9 +1010,12 @@ With a prefix argument ALL, cancel every pending copy."
 
 (defun zr-shadowfile--unlock-state-file ()
   "Release the multisession writer lock only if this Emacs owns it."
-  (when (and zr-shadowfile--state-lock-file
-             (eq t (file-locked-p zr-shadowfile--state-lock-file)))
-    (unlock-file zr-shadowfile--state-lock-file)))
+  ;; C file locking reads this variable directly despite its obsolescence.
+  (with-suppressed-warnings ((obsolete system-name))
+    (let ((system-name zr-shadowfile--state-system-name))
+      (when (and zr-shadowfile--state-lock-file
+                 (eq t (file-locked-p zr-shadowfile--state-lock-file)))
+        (unlock-file zr-shadowfile--state-lock-file)))))
 
 (defun zr-shadowfile--disable ()
   "Stop this mode, flush state, remove its hooks, and release its writer lock."
@@ -1016,7 +1031,8 @@ With a prefix argument ALL, cancel every pending copy."
       (remove-hook 'kill-emacs-hook #'zr-shadowfile--kill-emacs)
       (zr-shadowfile--unlock-state-file)
       (setq zr-shadowfile--active nil zr-shadowfile--state nil
-            zr-shadowfile--state-directory nil zr-shadowfile--state-lock-file nil))))
+            zr-shadowfile--state-directory nil zr-shadowfile--state-lock-file nil
+            zr-shadowfile--state-system-name nil))))
 
 ;;;###autoload
 (define-minor-mode zr-shadowfile-mode
@@ -1041,7 +1057,8 @@ retaining pending tasks."
         (condition-case err
             (let ((rules (zr-shadowfile--rules)))
               (when (and zr-shadowfile-persist-state user-init-file)
-                (setq zr-shadowfile--state-directory
+                (setq zr-shadowfile--state-system-name (zr-shadowfile--machine-key)
+                      zr-shadowfile--state-directory
                       (file-name-as-directory
                        (zr-shadowfile--expand-path multisession-directory)))
                 (when (file-remote-p zr-shadowfile--state-directory)
@@ -1049,11 +1066,15 @@ retaining pending tasks."
                 (make-directory zr-shadowfile--state-directory t)
                 (setq zr-shadowfile--state-lock-file
                       (expand-file-name
-                       (concat "zr-shadowfile-" (secure-hash 'sha256 (system-name)) ".lock")
+                       (concat "zr-shadowfile-"
+                               (secure-hash 'sha256 zr-shadowfile--state-system-name) ".lock")
                        zr-shadowfile--state-directory))
-                (when (stringp (file-locked-p zr-shadowfile--state-lock-file))
-                  (user-error "Shadow copy state is locked by another Emacs"))
-                (let ((create-lockfiles t)) (lock-file zr-shadowfile--state-lock-file))
+                (with-suppressed-warnings ((obsolete system-name))
+                  (let ((system-name zr-shadowfile--state-system-name)
+                        (create-lockfiles t))
+                    (when (stringp (file-locked-p zr-shadowfile--state-lock-file))
+                      (user-error "Shadow copy state is locked by another Emacs"))
+                    (lock-file zr-shadowfile--state-lock-file)))
                 (setq zr-shadowfile--state (zr-shadowfile--make-state)))
               (zr-shadowfile--read-state)
               (zr-shadowfile--prune-missing-sources)
