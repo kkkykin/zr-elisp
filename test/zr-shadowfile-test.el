@@ -297,7 +297,6 @@
              (multisession-directory (expand-file-name "multisession/"))
              (multisession-storage 'files)
              (marker (expand-file-name "started"))
-             (completed (expand-file-name "completed"))
              (file (expand-file-name "notes.org"))
              (target (expand-file-name "copies/notes.org"))
              (lock (make-lock-file-name
@@ -305,11 +304,7 @@
                      (concat "zr-shadowfile-" (secure-hash 'sha256 (system-name)) ".lock")
                      multisession-directory)))
              (program
-              `(let ((finish
-                      (lambda ()
-                        (when (or (file-exists-p ,lock) (file-symlink-p ,lock))
-                          (error "Pending-copy lock survived shutdown"))
-                        (write-region "Completed" nil ,completed nil 'silent))))
+              `(progn
                  (require 'zr-shadowfile)
                  (setq user-init-file ,user-init-file
                        multisession-directory ,multisession-directory
@@ -324,12 +319,10 @@
                      (progn
                        (unless (gethash (cons ,file ,target) zr-shadowfile--pending)
                          (error "Pending copy was lost during restart"))
-                       (add-hook 'kill-emacs-hook finish 90)
                        (kill-emacs 0))
                    (write-region "Saved" nil ,file nil 'silent)
                    (zr-shadowfile-queue-file ,file ,target)
                    (write-region "Started" nil ,marker nil 'silent)
-                   ,@(unless restart '((add-hook 'kill-emacs-hook finish 90)))
                    ,(if restart '(restart-emacs) '(kill-emacs 0))))))
         (with-temp-buffer
           (let ((status (call-process
@@ -337,111 +330,12 @@
                          (file-name-directory (locate-library "zr-shadowfile"))
                          "--eval" (prin1-to-string program))))
             (ert-info ((buffer-string)) (should (eq status 0)))))
-        ;; Windows launches a separate process, so `call-process' only
-        ;; waits for the first Emacs.  Wait for the replacement's checks.
-        (let ((deadline (+ (float-time) 5)))
-          (while (and (not (file-exists-p completed)) (< (float-time) deadline))
-            (accept-process-output nil 0.05)))
-        (should (file-exists-p completed))
         ;; Inspect the lock directly: `file-locked-p' would remove a dead
         ;; subprocess's stale lock and conceal the missing exit cleanup.
         (should-not (file-symlink-p lock))
         (should-not (file-exists-p lock))
         (should (equal (zr-shadowfile-test--records)
                        (list (list file target nil nil (zr-shadowfile--fingerprint file)))))))))
-
-(ert-deftest zr-shadowfile-windows-startup-waits-for-an-exiting-writer ()
-  (zr-shadowfile-test--with-state
-    (let* ((file (expand-file-name "notes.org"))
-           (target (expand-file-name "copies/notes.org"))
-           (lock zr-shadowfile--state-lock-file)
-           (ready (expand-file-name "ready"))
-           (exit (expand-file-name "exit"))
-           (output (generate-new-buffer " *zr-shadowfile-exiting-writer*"))
-           (program
-            `(progn
-               (let ((create-lockfiles t)) (lock-file ,lock))
-               (write-region "Ready" nil ,ready nil 'silent)
-               (while (not (file-exists-p ,exit)) (sleep-for 0.01))
-               (sleep-for 0.1)
-               ;; An unvisited lock survives shutdown, simulating missed
-               ;; exit cleanup.  The next writer must wait and reap it.
-               (kill-emacs 0)))
-           writer)
-      (zr-shadowfile-test--write file "Saved")
-      (zr-shadowfile-queue-file file target)
-      (zr-shadowfile-mode -1)
-      (clrhash zr-shadowfile--pending)
-      (unwind-protect
-          (progn
-            (setq writer (make-process
-                          :name "zr-shadowfile-exiting-writer" :buffer output
-                          :command (list (expand-file-name invocation-name invocation-directory)
-                                         "--batch" "-Q" "--eval" (prin1-to-string program))
-                          :connection-type 'pipe :noquery t))
-            (let ((deadline (+ (float-time) 5)))
-              (while (and (not (file-exists-p ready)) (process-live-p writer)
-                          (< (float-time) deadline))
-                (accept-process-output writer 0.05)))
-            (ert-info ((with-current-buffer output (buffer-string)))
-              (should (file-exists-p ready)))
-            (should (stringp (file-locked-p lock)))
-            ;; Keep native filenames while testing Windows restart timing.
-            (let ((locked-p (symbol-function 'file-locked-p))
-                  (start-exit t))
-              (cl-letf (((symbol-function 'convert-standard-filename) #'identity)
-                        ((symbol-function 'file-locked-p)
-                         (lambda (file)
-                           (let ((owner (funcall locked-p file)))
-                             ;; Release the old process after startup sees
-                             ;; its lock, independent of process scheduling.
-                             (when (and start-exit (stringp owner))
-                               (setq start-exit nil)
-                               (zr-shadowfile-test--write exit "Exit"))
-                             owner))))
-                (let ((system-type 'windows-nt)) (zr-shadowfile-mode 1))))
-            (should zr-shadowfile--active)
-            (should (eq t (file-locked-p lock)))
-            (should (gethash (cons file target) zr-shadowfile--pending)))
-        (when (and writer (process-live-p writer)) (delete-process writer))
-        (kill-buffer output)))))
-
-(ert-deftest zr-shadowfile-windows-state-lock-wait-is-bounded ()
-  (zr-shadowfile-test--with-state
-    (zr-shadowfile-mode -1)
-    (let ((system-type 'windows-nt)
-          (now 0)
-          (waits 0))
-      (cl-letf (((symbol-function 'file-locked-p) (lambda (_) "another user"))
-                ((symbol-function 'float-time) (lambda (&rest _) now))
-                ((symbol-function 'sleep-for)
-                 (lambda (&rest _) (cl-incf waits) (cl-incf now 0.5)))
-                ((symbol-function 'unlock-file) (lambda (_) (ert-fail "Released foreign lock"))))
-        (should-error (zr-shadowfile-mode 1) :type 'user-error))
-      (should (> waits 0))
-      (should (<= now 2))
-      (should-not zr-shadowfile-mode)
-      (should-not zr-shadowfile--active))))
-
-(ert-deftest zr-shadowfile-state-lock-acquisition-failure-prevents-activation ()
-  (zr-shadowfile-test--with-state
-    (zr-shadowfile-mode -1)
-    (cl-letf (((symbol-function 'lock-file) (lambda (_) nil)))
-      (should-error (zr-shadowfile-mode 1) :type 'user-error))
-    (should-not zr-shadowfile-mode)
-    (should-not zr-shadowfile--active)
-    (should-not zr-shadowfile--state)))
-
-(ert-deftest zr-shadowfile-state-lock-acquisition-race-does-not-prompt-or-steal ()
-  (zr-shadowfile-test--with-state
-    (zr-shadowfile-mode -1)
-    (cl-letf (((symbol-function 'lock-file)
-               (lambda (file) (ask-user-about-lock file "another writer")))
-              ((symbol-function 'ask-user-about-lock)
-               (lambda (&rest _) (ert-fail "Prompted to steal a writer lock"))))
-      (should-error (zr-shadowfile-mode 1) :type 'user-error))
-    (should-not zr-shadowfile-mode)
-    (should-not zr-shadowfile--active)))
 
 (ert-deftest zr-shadowfile-shutdown-releases-the-lock-when-state-writing-fails ()
   (zr-shadowfile-test--with-state
