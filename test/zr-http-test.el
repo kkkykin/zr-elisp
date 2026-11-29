@@ -180,6 +180,94 @@
         (should-not (cl-some #'buffer-live-p (zr-http-request-buffers request)))
         (should-not (cl-some #'file-exists-p (zr-http-request-files request)))))))
 
+(ert-deftest zr-http-locked-temporary-files-do-not-interrupt-completion ()
+  (zr-http-test--server
+    (zr-test-with-temp-directory
+      (let ((temporary-file-directory default-directory)
+            (delete (symbol-function 'delete-file)))
+        (dolist (action '(success cancel timeout startup))
+          (let ((locked t) request callbacks)
+            (cl-letf (((symbol-function 'delete-file)
+                       (lambda (file &optional trash)
+                         (if (and locked
+                                  (string-prefix-p "zr-http-headers-" (file-name-nondirectory file)))
+                             (signal 'file-error (list "Removing old name" "Permission denied" file))
+                           (funcall delete file trash)))))
+              (unwind-protect
+                  (progn
+                    (let ((options
+                           (list :curl-program (if (eq action 'startup) "/no-such-curl" "curl")
+                                 :timeout (if (eq action 'timeout) 0.02 3)
+                                 :headers '(("X-Test" . "cleanup")) :body (unibyte-string 0 1)
+                                 :auth '(:scheme basic :user "test" :password "secret")
+                                 :callback (lambda (response error) (push (list response error) callbacks)))))
+                      (if (eq action 'startup)
+                          (should-error (apply #'zr-http-request (concat url "/bytes") options)
+                                        :type 'file-missing)
+                        (setq request
+                              (apply #'zr-http-request
+                                     (concat url (if (eq action 'success) "/bytes" "/slow")) options))
+                        (when (eq action 'cancel) (zr-http-cancel request))
+                        (zr-http-test--wait request)
+                        (should (= (length callbacks) 1))
+                        (if (eq action 'success)
+                            (progn
+                              (should (= 200 (plist-get (caar callbacks) :status)))
+                              (should-not (cadar callbacks)))
+                          (should-not (caar callbacks))
+                          (should (cadar callbacks)))
+                        (should-not (process-live-p (zr-http-request-process request)))
+                        (should-not (cl-some #'buffer-live-p (zr-http-request-buffers request)))
+                        (zr-http-cancel request)
+                        (should (= (length callbacks) 1))))
+                    (let ((files (directory-files default-directory nil "\\`zr-http-")))
+                      (should (= (length files) 1))
+                      (should (string-prefix-p "zr-http-headers-" (car files))))
+                    (setq locked nil)
+                    (let ((deadline (+ (float-time) 3)))
+                      (while (and (directory-files default-directory nil "\\`zr-http-")
+                                  (< (float-time) deadline))
+                        (accept-process-output nil 0.05)))
+                    (should-not (directory-files default-directory nil "\\`zr-http-")))
+                (setq locked nil)
+                (when request (zr-http-cancel request))))))))))
+
+(ert-deftest zr-http-persistent-file-locks-stop-retrying-without-changing-result ()
+  (zr-http-test--server
+    (zr-test-with-temp-directory
+      (let* ((temporary-file-directory default-directory)
+             (delete (symbol-function 'delete-file))
+             (show-message (symbol-function 'message))
+             (attempts 0) reported
+             (request (zr-http-request (concat url "/slow") :headers '(("X-Test" . "cleanup")))))
+        (cl-letf (((symbol-function 'delete-file)
+                   (lambda (file &optional trash)
+                     (if (string-prefix-p "zr-http-headers-" (file-name-nondirectory file))
+                         (progn
+                           (cl-incf attempts)
+                           (signal 'file-error (list "Removing old name" "Permission denied" file)))
+                       (funcall delete file trash))))
+                  ((symbol-function 'message)
+                   (lambda (format-string &rest args)
+                     (when (and format-string
+                                (string-prefix-p "Cannot remove HTTP temporary file" format-string))
+                       (setq reported (apply #'format-message format-string args)))
+                     (apply show-message format-string args))))
+          (unwind-protect
+              (progn
+                (zr-http-cancel request)
+                (should (equal "HTTP request cancelled" (zr-http-request-error request)))
+                (let ((deadline (+ (float-time) 3)))
+                  (while (and (not reported) (< (float-time) deadline))
+                    (accept-process-output nil 0.05)))
+                (should reported)
+                (should (string-search "Permission denied" reported))
+                (let ((previous attempts))
+                  (accept-process-output nil 0.2)
+                  (should (= attempts previous)))
+                (should (equal "HTTP request cancelled" (zr-http-request-error request))))
+            (zr-http-cancel request)))))))
+
 (ert-deftest zr-http-publish-failure-returns-only-an-error ()
   (zr-http-test--server
     (zr-test-with-temp-directory

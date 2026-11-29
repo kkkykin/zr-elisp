@@ -1821,6 +1821,52 @@
           (zr-shadowfile-mode 1)
           (should (gethash (cons file target) zr-shadowfile--pending)))))))
 
+(ert-deftest zr-shadowfile-exit-and-shutdown-tolerate-locked-http-temporary-files ()
+  (dolist (action '(exit timeout kill no-exit-copy))
+    (zr-shadowfile-test--with-state
+      (zr-shadowfile-test--with-webdav
+        (let ((file (expand-file-name "notes.org"))
+              (target (if (eq action 'timeout)
+                          (format "/webdav:127.0.0.1#%s:/__test__/slow" port)
+                        (concat remote-root "notes.org")))
+              (zr-shadowfile-exit-timeout (if (eq action 'timeout) 0.01 5))
+              (temporary-file-directory default-directory)
+              (delete (symbol-function 'delete-file))
+              (locked t) denied)
+          (zr-shadowfile-test--write file "Saved")
+          (zr-shadowfile-test--queue-async file target)
+          (cl-letf (((symbol-function 'delete-file)
+                     (lambda (name &optional trash)
+                       (if (and locked
+                                (string-prefix-p "zr-http-headers-" (file-name-nondirectory name)))
+                           (progn
+                             (setq denied t)
+                             (signal 'file-error (list "Removing old name" "Permission denied" name)))
+                         (funcall delete name trash))))
+                    ((symbol-function 'yes-or-no-p)
+                     (lambda (prompt)
+                       (should (eq action 'timeout))
+                       (should (string-match-p "1 copies remain pending" prompt))
+                       t)))
+            (let ((batch (zr-shadowfile-copy-files t)))
+              (pcase action
+                ((or 'exit 'timeout) (should (zr-shadowfile--query-exit)))
+                ('kill (zr-shadowfile--kill-emacs))
+                ('no-exit-copy
+                 (let ((zr-shadowfile-copy-on-exit nil))
+                   (should (zr-shadowfile--query-exit)))))
+              (should denied)
+              (should (zr-shadowfile--batch-done batch))
+              (should-not zr-shadowfile--batch)
+              (if (eq action 'exit)
+                  (progn
+                    (should (= (zr-shadowfile--batch-copied batch) 1))
+                    (should-not (zr-shadowfile-test--state)))
+                (should (member (cons file target) (zr-shadowfile-test--state)))))
+            (setq locked nil)
+            (zr-shadowfile-test--wait-until
+             (lambda () (not (directory-files default-directory nil "\\`zr-http-"))))))))))
+
 (ert-deftest zr-shadowfile-async-rule-values-are-captured-without-starting-queued-files ()
   (dolist (async '(nil t 0 1 0.05))
     (zr-shadowfile-test--with-state

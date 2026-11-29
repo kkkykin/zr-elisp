@@ -204,8 +204,25 @@ Validate the resulting headers and proxy before callers allocate resources."
     (unless (and status (>= status 200)) (error "Incomplete HTTP response"))
     (list :status status :headers (nreverse headers))))
 
+(defun zr-http--delete-files (files retries)
+  "Delete temporary FILES, retrying file errors RETRIES more times.
+Report persistent errors without interrupting request completion."
+  (let (pending)
+    (dolist (file files)
+      (condition-case err
+          (delete-file file)
+        (file-missing nil)
+        (file-error
+         (if (> retries 0)
+             (push file pending)
+           (message "Cannot remove HTTP temporary file %s: %s"
+                    file (error-message-string err))))))
+    (when pending
+      ;; Windows may retain curl's file handles briefly after process deletion.
+      (run-at-time 0.1 nil #'zr-http--delete-files (nreverse pending) (1- retries)))))
+
 (defun zr-http--cleanup (request)
-  "Release all resources owned by REQUEST."
+  "Release REQUEST's resources, retrying locked temporary files in background."
   (when (timerp (zr-http-request-timer request))
     (cancel-timer (zr-http-request-timer request)))
   (when-let* ((process (zr-http-request-process request)) ((process-live-p process)))
@@ -215,8 +232,7 @@ Validate the resulting headers and proxy before callers allocate resources."
       (when-let* ((process (get-buffer-process buffer)) ((process-live-p process)))
         (delete-process process))
       (kill-buffer buffer)))
-  (dolist (file (zr-http-request-files request))
-    (when (file-exists-p file) (delete-file file))))
+  (zr-http--delete-files (zr-http-request-files request) 10))
 
 (defun zr-http--finish (request response error)
   "Finish REQUEST with RESPONSE or ERROR, invoking its callback once."
