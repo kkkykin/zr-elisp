@@ -47,6 +47,44 @@ Use -e with an engine name from termux-tts-engines to select an engine."
         (error "%s failed (%s)" program status)))
     (buffer-string)))
 
+;;;###autoload
+(cl-defun zr-termux-open (path-or-url &key (action 'view) chooser content-type)
+  "Open PATH-OR-URL in an external app using termux-open.
+ACTION is `view' (the default) or `send'.  CHOOSER non-nil always shows
+the app chooser.  CONTENT-TYPE is an optional MIME type string.
+With a prefix argument, prompt for ACTION, CHOOSER and CONTENT-TYPE."
+  (interactive
+   (cons (read-string "Path or URL: ")
+         (when current-prefix-arg
+           (list :action (intern (completing-read "Action: " '("view" "send")
+                                                  nil t nil nil "view"))
+                 :chooser (y-or-n-p "Always show the app chooser? ")
+                 :content-type
+                 (let ((type (read-string "MIME type (optional): ")))
+                   (unless (string-empty-p type) type))))))
+  (let ((default-directory (or (unhandled-file-name-directory default-directory)
+                               (expand-file-name "~/")))
+        (action-argument (pcase action
+                           ('view "--view")
+                           ('send "--send")
+                           (_ (user-error "Unknown termux-open action: %S" action))))
+        ;; Keep leading dashes out of the upstream realpath invocation.
+        (target (if (string-prefix-p "-" path-or-url)
+                    (concat "./" path-or-url)
+                  path-or-url)))
+    (apply #'zr-termux--call "termux-open" action-argument
+           (append (when chooser '("--chooser"))
+                   (when content-type (list "--content-type" content-type))
+                   (list "--" target)))))
+
+;;;###autoload
+(defun zr-termux-browse-url (url &rest _)
+  "Open URL via `zr-termux-open' for `browse-url-browser-function'."
+  (zr-termux-open url))
+
+;;;###autoload
+(function-put 'zr-termux-browse-url 'browse-url-browser-kind 'external)
+
 (defun zr-termux-battery ()
   "Return battery status as a JSON object."
   (json-parse-string (zr-termux--call "termux-battery-status")))

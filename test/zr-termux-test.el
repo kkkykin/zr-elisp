@@ -4,7 +4,27 @@
 
 (require 'ert)
 (require 'cl-lib)
+(require 'browse-url)
 (require 'zr-termux)
+
+(ert-deftest zr-termux-test-open-options ()
+  (cl-letf (((symbol-function 'zr-termux--call) #'list))
+    (should (equal (zr-termux-open "https://qq.com")
+                   '("termux-open" "--view" "--" "https://qq.com")))
+    (should (equal (zr-termux-open "-photo 01.png" :action 'send :chooser t
+                                   :content-type "image/png")
+                   '("termux-open" "--send" "--chooser" "--content-type"
+                     "image/png" "--" "./-photo 01.png")))
+    (should-error (zr-termux-open "https://qq.com" :action 'edit) :type 'user-error)))
+
+(ert-deftest zr-termux-test-browse-url ()
+  (let ((browse-url-browser-function #'zr-termux-browse-url)
+        (browse-url-handlers nil)
+        (browse-url-default-handlers nil)
+        (url "https://qq.com/?a=b&c=d"))
+    (cl-letf (((symbol-function 'zr-termux--call) #'list))
+      (should (equal (browse-url url t)
+                     (list "termux-open" "--view" "--" url))))))
 
 (ert-deftest zr-termux-test-tts-utf8-stdin ()
   (let ((cat (executable-find "cat"))
