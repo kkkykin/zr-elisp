@@ -21,7 +21,11 @@ Each rule supports :selector (a `zr-erc-selector-match-p' selector),
 numbers, default \=(0)).  Without :regexp, the entire source is group 0.
 For example a tag-only rule is (:source (:tag \"+display-name\")).  Multiple
 groups let one relaymsg sender contribute both a display name and a numeric
-ID.
+ID.  Optional :insert and :label strings expand regexp backreferences with
+case preserved.  :groups still selects the names used for matching; :insert
+is the text inserted after a candidate is confirmed (default the candidate
+itself), and :label is nickname metadata for opt-in display rules.
+Matching uses the captured names, with case ignored.
 Nil rules disable relay completion."
   :type 'sexp :group 'zr-erc-completion)
 (defcustom zr-erc-completion-input-regexp
@@ -53,13 +57,25 @@ Only `zr-erc-completion-input-group' is replaced, so @ stays in the input."
           (let ((regexp (plist-get rule :regexp)))
             (when (if regexp (string-match regexp value)
                     (set-match-data (list 0 (length value))) t)
-              (delq nil
-                    (mapcar (lambda (group)
-                              (when-let* ((name (match-string group value))
-                                          ((not (string-blank-p name)))
-                                          ((not (string-match-p "[[:cntrl:]]" name))))
-                                name))
-                            (or (plist-get rule :groups) '(0)))))))
+              (let ((insert (when-let* ((template (plist-get rule :insert)))
+                              (match-substitute-replacement template t nil value)))
+                    (label (when-let* ((template (plist-get rule :label)))
+                             (match-substitute-replacement template t nil value))))
+                (when (or (null insert)
+                          (and (not (string-blank-p insert))
+                               (not (string-match-p "[[:cntrl:]]" insert))))
+                  (setq label (and label (not (string-blank-p label))
+                                   (not (string-match-p "[[:cntrl:]]" label)) label))
+                  (delq nil
+                        (mapcar (lambda (group)
+                                  (when-let* ((name (match-string-no-properties group value))
+                                              ((not (string-blank-p name)))
+                                              ((not (string-match-p "[[:cntrl:]]" name))))
+                                    (if (or insert label)
+                                        (propertize name 'zr-erc-completion-insert insert
+                                                    'zr-erc-completion-label label)
+                                      name)))
+                                (or (plist-get rule :groups) '(0)))))))))
         nconc names into candidates
         when (and names (plist-get rule :break)) return candidates
         finally return candidates)))))
@@ -93,6 +109,22 @@ Only `zr-erc-completion-input-group' is replaced, so @ stays in the input."
               (setq candidates (nconc candidates (zr-erc-completion--extract context)))))
           (delete-dups candidates))))))
 
+(defun zr-erc-completion--finish (candidates begin name status)
+  "Insert the confirmed NAME from CANDIDATES at BEGIN when STATUS is finished."
+  (when (eq status 'finished)
+    (when-let* ((candidate (or (assoc-string name candidates)
+                              (assoc-string name candidates t))))
+      (let ((text (get-text-property 0 'zr-erc-completion-insert candidate))
+            (label (get-text-property 0 'zr-erc-completion-label candidate)))
+        (when (and (or text label)
+                   (equal (buffer-substring-no-properties begin (point)) name))
+          (setq text (substring-no-properties (or text candidate)))
+          (delete-region begin (point))
+          (insert (if label
+                      (propertize text 'zr-erc-mention (list :text text :label label)
+                                  'rear-nonsticky '(zr-erc-mention))
+                    text)))))))
+
 (defun zr-erc-completion-at-point ()
   "Complete a configured trigger from history, or defer to ordinary ERC completion."
   (when (and zr-erc-completion-rules
@@ -103,8 +135,12 @@ Only `zr-erc-completion-input-group' is replaced, so @ stays in the input."
       (when (string-match zr-erc-completion-input-regexp input)
         (when-let* ((start (match-beginning zr-erc-completion-input-group))
                     (end (match-end zr-erc-completion-input-group)))
-          (list (+ erc-input-marker start) (+ erc-input-marker end)
-                (zr-erc-completion--candidates) :exclusive t))))))
+          (let ((begin (copy-marker (+ erc-input-marker start)))
+                (candidates (zr-erc-completion--candidates)))
+            (list (marker-position begin) (+ erc-input-marker end)
+                  (completion-table-case-fold candidates) :exclusive t
+                  :exit-function
+                  (apply-partially #'zr-erc-completion--finish candidates begin))))))))
 
 ;;;###autoload (autoload 'erc-zr-completion-mode "zr-erc-completion" nil t)
 (define-erc-module zr-completion nil

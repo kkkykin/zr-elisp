@@ -21,8 +21,8 @@ The first effective sender replacement sets the displayed nickname.
 Text replacements are applied in rule and match order, skipping overlapping
 ranges.  All rules match the original source, before display changes.
 Each rule supports :selector (a `zr-erc-selector-match-p' selector),
-:source (sender, body, text, or (:tag TAG), default text), :break (default nil),
-and an optional :regexp.
+:source (sender, body, text, input, or (:tag TAG), default text), :break
+(default nil), and an optional :regexp.
 :replace-sender and :replace-text are optional strings or functions.
 Strings use `replace-match' backreferences, with case preserved.  Functions
 receive the original context plus :source, :value and a :groups vector
@@ -38,6 +38,13 @@ Nonempty sender replacements containing controls or only whitespace are
 rejected.  Sender and text replacements work independently.
 Use text rules for history whose original metadata ERC has already removed.
 Tag sources use values after `zr-erc-message-tag-receive-remap'.
+Input is processed only by explicit :source input rules, which support
+:replace-text.  Input callbacks also receive :label when the entire match
+is a completed token carrying valid zr-erc-mention metadata.  This metadata
+is a plist with :text (the original token) and :label (its nickname).
+Input overlays refresh on edits only when input rules are configured;
+point movement never changes the display.  Disabling the mode removes
+overlays in both history and input, preserving the original text and labels.
 Nil disables display changes.  This option supports buffer-local values."
   :type 'sexp :group 'zr-erc-display)
 
@@ -83,13 +90,20 @@ All effective text replacements are collected in rule and match order."
                                     (max (/ (length (match-data)) 2)
                                          (if regexp (1+ (regexp-opt-depth regexp)) 1))
                                     collect (match-string-no-properties group value))))
-                  (data (append (list :source source :value (substring-no-properties value)
-                                      :groups groups)
-                                context))
                   (begin (match-beginning 0))
                   (end (match-end 0))
-                  (name (zr-erc-display--replacement
-                         (plist-get rule :replace-sender) data value))
+                  (mention (and (eq source 'input) (< begin end)
+                                (get-text-property begin 'zr-erc-mention value)))
+                  (label (and mention
+                              (equal (plist-get mention :text)
+                                     (substring-no-properties value begin end))
+                              (plist-get mention :label)))
+                  (data (append (list :source source :value (substring-no-properties value)
+                                      :groups groups :label label)
+                                context))
+                  (name (unless (eq source 'input)
+                          (zr-erc-display--replacement
+                           (plist-get rule :replace-sender) data value)))
                   (text (zr-erc-display--replacement
                          (plist-get rule :replace-text) data value)))
              ;; Advance past empty matches; without a regexp, match only once.
@@ -257,7 +271,7 @@ never search for a repeated match fragment."
   (let ((shown (if (and (not reference) (eq (plist-get result :source) 'body))
                    (zr-erc-display--body-display-text start end)
                  (buffer-substring-no-properties start end))))
-    (if (and (not reference) (eq (plist-get result :source) 'text))
+    (if (and (not reference) (memq (plist-get result :source) '(text input)))
         (when (and (string= shown (plist-get result :value))
                    (<= sender-end (+ start (plist-get result :begin))))
           (cons (+ start (plist-get result :begin))
@@ -372,24 +386,61 @@ never search for a repeated match fragment."
                         (zr-erc-display--message-start (point-min)) (point-max)))))
     (zr-erc-display--render)))
 
+(defun zr-erc-display--input-rules-p ()
+  "Return non-nil when display is enabled with explicit input rules."
+  (and (bound-and-true-p erc-zr-display-mode)
+       (cl-some (lambda (rule) (eq (plist-get rule :source) 'input))
+                zr-erc-display-rules)))
+
+(defun zr-erc-display--render-input ()
+  "Refresh input overlays using only explicit input rules."
+  (save-match-data
+    (save-excursion
+      (save-restriction
+        (widen)
+        (when-let* ((start (and (markerp erc-input-marker)
+                               (marker-position erc-input-marker))))
+          (narrow-to-region start (point-max))
+          (zr-erc-display--clear)
+          (when (zr-erc-display--input-rules-p)
+            (zr-erc-display--apply
+             start start
+             (append (list :input (buffer-substring (point-min) (point-max)))
+                     (zr-erc-context))
+             start (point-max))))))))
+
+(defun zr-erc-display--input-changed (_begin end _old-length)
+  "Refresh opted-in input overlays after a change ending at END."
+  (when (and (bound-and-true-p erc-zr-display-mode)
+             (markerp erc-input-marker) (marker-position erc-input-marker)
+             (>= end erc-input-marker))
+    (zr-erc-display--render-input)))
+
 ;;;###autoload
 (defun zr-erc-display-refresh ()
-  "Refresh retained history after changing display rules."
+  "Refresh retained history and opted-in input after changing display rules."
   (interactive)
   (save-excursion
     (save-restriction
       (widen)
-      (when (and (markerp erc-insert-marker) (marker-position erc-insert-marker))
-        (narrow-to-region (point-min) erc-insert-marker))
-      (if (bound-and-true-p erc-zr-display-mode)
-          (zr-erc-display--render)
-        (zr-erc-display--clear)
-        (zr-erc-display--refill-wrap)))))
+      (unless (bound-and-true-p erc-zr-display-mode)
+        (zr-erc-display--clear))
+      (save-restriction
+        (when (and (markerp erc-insert-marker) (marker-position erc-insert-marker))
+          (narrow-to-region (point-min) erc-insert-marker))
+        (if (bound-and-true-p erc-zr-display-mode)
+            (zr-erc-display--render)
+          (zr-erc-display--refill-wrap)))
+      (if (zr-erc-display--input-rules-p)
+          (add-hook 'after-change-functions #'zr-erc-display--input-changed nil t)
+        (remove-hook 'after-change-functions #'zr-erc-display--input-changed t))
+      (zr-erc-display--render-input))))
 
 ;;;###autoload (autoload 'erc-zr-display-mode "zr-erc-display" nil t)
 (define-erc-module zr-display nil
   "Apply name and text replacements in this buffer using overlays.
-Enabling refreshes retained history; disabling restores the original display.
+Enabling refreshes retained history and explicitly configured input rules;
+disabling restores the original display.
 No reconnect or channel rejoin is needed.  When `erc-fill-wrap-mode' is
 active, also update its indentation to match the displayed text."
   ((add-hook 'erc-insert-post-hook #'zr-erc-display--insert 85 t)

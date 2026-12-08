@@ -71,6 +71,124 @@
           (erc-zr-display-mode 1)
           (should (equal (get-char-property speaker 'display) "Sydney Dian")))))))
 
+(defconst zr-erc-display-test--input-rules
+  '((:source input :regexp "{[0-9A-Z]+}"
+     :replace-text (lambda (context) (plist-get context :label)))))
+
+(defun zr-erc-display-test--complete-mention ()
+  "Insert history and complete a mention; return the token's start."
+  (insert (propertize "<relay> hello\n" 'zr-erc-completion-context
+                      '(:sender "xxxxx-BB1E5A2E42781334X778FB2BCA7354C9/qqofficial")))
+  (setq erc-insert-marker (copy-marker (point)))
+  (insert "ERC> ")
+  (setq erc-input-marker (copy-marker (point)))
+  (insert "@bb1e5a2")
+  (let ((zr-erc-completion-rules
+         '((:source sender :regexp "\\`\\(.+\\)-\\([0-9A-Z]+\\)/qqofficial\\'"
+            :groups (1 2) :insert "{\\2}" :label "\\1")))
+        (erc-complete-functions '(zr-erc-completion-at-point)))
+    (erc-tab 1))
+  (1+ (marker-position erc-input-marker)))
+
+(ert-deftest zr-erc-display-input-is-opt-in-and-toggleable ()
+  (let ((erc-modules nil)
+        ;; A history text rule must never apply to the input area.
+        (zr-erc-display-rules '((:source text :regexp "{[0-9A-Z]+}" :replace-text "wrong"))))
+    (with-temp-buffer
+      (erc-mode)
+      (erc-zr-display-mode 1)
+      (let* ((token (zr-erc-display-test--complete-mention))
+             (original (erc-user-input))
+             (commands post-command-hook))
+        (should (equal original "@{BB1E5A2E42781334X778FB2BCA7354C9}"))
+        (should-not (get-char-property token 'display))
+        (should-not (memq #'zr-erc-display--input-changed after-change-functions))
+        (setq zr-erc-display-rules
+              (append zr-erc-display-rules zr-erc-display-test--input-rules))
+        (zr-erc-display-refresh)
+        (should (equal (get-char-property token 'display) "xxxxx"))
+        (should-not (get-char-property erc-input-marker 'display))
+        (should (equal (erc-user-input) original))
+        (should (memq #'zr-erc-display--input-changed after-change-functions))
+        (should (equal post-command-hook commands))
+        (goto-char (+ token 3))
+        (should (equal (get-char-property (point) 'display) "xxxxx"))
+        (save-restriction
+          (narrow-to-region erc-input-marker (point-max))
+          (erc-zr-display-mode -1))
+        (should-not (get-char-property token 'display))
+        (should-not (memq #'zr-erc-display--input-changed after-change-functions))
+        (should (get-text-property token 'zr-erc-mention))
+        (should (equal (erc-user-input) original))
+        (erc-zr-display-mode 1)
+        (should (equal (get-char-property token 'display) "xxxxx"))
+        (setq zr-erc-display-rules nil)
+        (zr-erc-display-refresh)
+        (should-not (get-char-property token 'display))
+        (should-not (memq #'zr-erc-display--input-changed after-change-functions))))))
+
+(ert-deftest zr-erc-display-input-completion-refreshes-and-edits-invalidate ()
+  (let ((erc-modules nil)
+        (zr-erc-display-rules zr-erc-display-test--input-rules))
+    (with-temp-buffer
+      (erc-mode)
+      (erc-zr-display-mode 1)
+      (let ((token (zr-erc-display-test--complete-mention)))
+        ;; Completion renders immediately, with no explicit refresh.
+        (should (equal (get-char-property token 'display) "xxxxx"))
+        (goto-char (point-max))
+        (insert " tail")
+        (should (equal (get-char-property token 'display) "xxxxx"))
+        (should-not (get-text-property (- (point) 4) 'zr-erc-mention))
+        (goto-char (1+ token))
+        (delete-char 1)
+        (insert "C")
+        (should-not (get-char-property token 'display))
+        (should (equal (erc-user-input) "@{CB1E5A2E42781334X778FB2BCA7354C9} tail"))
+        (delete-region erc-input-marker (point-max))
+        (should-not (cl-some (lambda (overlay) (overlay-get overlay 'zr-erc-display))
+                            (overlays-in erc-input-marker (point-max))))))))
+
+(ert-deftest zr-erc-display-input-labels-stay-with-their-own-tokens ()
+  (let ((erc-modules nil)
+        (zr-erc-display-rules zr-erc-display-test--input-rules))
+    (with-temp-buffer
+      (erc-mode)
+      (erc-zr-display-mode 1)
+      (let ((first (zr-erc-display-test--complete-mention)))
+        (goto-char (point-max))
+        (insert " @")
+        (let ((second (point)))
+          (insert (propertize "{AA2}" 'zr-erc-mention '(:text "{AA2}" :label "另一个昵称")
+                              'rear-nonsticky '(zr-erc-mention)))
+          (insert " @{AA2}")
+          (should (equal (get-char-property first 'display) "xxxxx"))
+          (should (equal (get-char-property second 'display) "另一个昵称"))
+          ;; Manually typed text without metadata stays literal, even with the same ID.
+          (should-not (get-char-property (- (point) 4) 'display))
+          (should (= (length (overlays-in erc-input-marker (point-max))) 2)))))))
+
+(ert-deftest zr-erc-display-input-string-rules-and-isolation ()
+  (let ((erc-modules nil)
+        (zr-erc-display-rules
+         '((:source input :regexp "@\\([[:alpha:]]+\\)" :replace-text "<\\1>"))))
+    (with-temp-buffer
+      (erc-mode)
+      (insert "<bot> @Alice\n")
+      (put-text-property 2 5 'erc--speaker "bot")
+      (setq erc-insert-marker (copy-marker (point)))
+      (insert "ERC> ")
+      (setq erc-input-marker (copy-marker (point)))
+      (insert "@Alice @Bob")
+      (erc-zr-display-mode 1)
+      (should (equal (get-char-property erc-input-marker 'display) "<Alice>"))
+      (should (equal (get-char-property (- (point-max) 4) 'display) "<Bob>"))
+      (should-not (get-char-property 7 'display))
+      (should (equal (erc-user-input) "@Alice @Bob"))
+      (with-temp-buffer
+        (erc-mode)
+        (should-not (memq #'zr-erc-display--input-changed after-change-functions))))))
+
 (ert-deftest zr-erc-display-incoming-metadata ()
   (let ((erc-modules nil)
         (zr-erc-display-rules

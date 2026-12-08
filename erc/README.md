@@ -177,6 +177,27 @@ selectors as stitching. `zr-erc-completion-input-regexp` and
 `zr-erc-completion-input-group` control the trigger and the portion replaced.
 `zr-erc-completion-history-limit` bounds the amount of history scanned.
 
+Candidates match without regard to case. Optional `:insert` and `:label`
+templates use regexp backreferences, preserving the original case. `:groups`
+still selects the names used for matching; `:insert` determines the text
+inserted once a candidate is confirmed, and `:label` saves nickname metadata
+on that text. Without `:insert`, the selected candidate itself is inserted.
+For example:
+
+```elisp
+(setq-local zr-erc-completion-rules
+            '((:source sender
+               :regexp "\\`\\(.+\\)-\\([0-9A-Z]+\\)/qqofficial\\'"
+               :groups (1 2) :insert "{\\2}" :label "\\1")))
+```
+
+For `xxxxx-BB1E5A2E42781334X778FB2BCA7354C9/qqofficial`, both `@xxxx TAB`
+and `@bb1e5a2 TAB` insert `@{BB1E5A2E42781334X778FB2BCA7354C9}`. Completing
+only a shared prefix leaves the name unchanged until a candidate is confirmed.
+The default input replacement excludes `@`, so the template supplies only
+`{ID}`. Duplicate candidates keep the first entry's insertion text and label,
+following the same rule order and newest-first history order as ordinary names.
+
 ## Local display rules
 
 `zr-erc-display` changes local presentation with overlays: replace the speaker
@@ -188,6 +209,32 @@ To enable it during ERC setup:
 (require 'zr-erc-display)
 (add-to-list 'erc-modules 'zr-display)
 ```
+
+Input is unchanged by default. To display the completed mentions from the
+example above as `@xxxxx`, explicitly add a `:source input` rule:
+
+```elisp
+(setq-local zr-erc-display-rules
+            '((:source input :regexp "{[0-9A-Z]+}"
+               :replace-text (lambda (context) (plist-get context :label)))))
+(erc-zr-display-mode 1)
+```
+
+Input rules match the complete input after `erc-input-marker`; ordinary
+history rules never apply to input, and input rules never apply to history.
+Input replacements use the same strings, functions, rule order and `:break`
+behavior as history text replacements. Callbacks receive `:label` when the
+entire regexp match is a completed token with valid nickname metadata.
+Manually typed tokens without metadata remain literal in this example.
+
+Overlays keep the real `{ID}` text for sending and copying. Point movement
+does not expand it, and no `post-command-hook` is installed. Only buffers
+with explicit input rules install a local `after-change-functions` hook to
+refresh input overlays after edits. Editing an ID invalidates its saved label.
+Disabling `erc-zr-display-mode` shows the real text; enabling it restores
+valid nickname displays without another completion. After changing rules,
+call `zr-erc-display-refresh` to update overlays and the input change hook.
+These labels are local completion metadata; they do not travel with IRC messages.
 
 To extract a relay name and hide its duplicate body prefix, evaluate this in
 the conversation buffer; no rejoin is needed:

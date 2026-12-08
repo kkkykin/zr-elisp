@@ -8,6 +8,10 @@
     (:source text :regexp "^<\\(.+\\)-\\([0-9]+\\)/onebot> " :groups (1 2) :break t)
     (:source text :regexp "^<\\([^>]+\\)> " :groups (1))))
 
+(defconst zr-erc-completion-test--qqofficial-rules
+  '((:source sender :regexp "\\`\\(.+\\)-\\([0-9A-Z]+\\)/qqofficial\\'"
+     :groups (1 2) :insert "{\\2}" :label "\\1")))
+
 (ert-deftest zr-erc-completion-relay-sender-and-custom-groups ()
   (should-not zr-erc-completion-rules)
   (should-not (zr-erc-completion--extract '(:sender "白雪-17225180/onebot")))
@@ -135,6 +139,93 @@
         (erc-tab 1)
         (should (equal (buffer-substring-no-properties erc-input-marker (point-max))
                        "@Sydney"))))))
+
+(ert-deftest zr-erc-completion-insert-and-label-templates ()
+  (let ((zr-erc-completion-rules zr-erc-completion-test--qqofficial-rules)
+        (id "BB1E5A2E42781334X778FB2BCA7354C9"))
+    (string-match "\\(outer\\)" "outer")
+    (let* ((before (match-data))
+           (candidates (zr-erc-completion--extract
+                        (list :sender (concat "xxxxx-" id "/qqofficial")))))
+      (should (equal candidates (list "xxxxx" id)))
+      (dolist (candidate candidates)
+        (should (equal (get-text-property 0 'zr-erc-completion-insert candidate)
+                       (concat "{" id "}")))
+        (should (equal (get-text-property 0 'zr-erc-completion-label candidate) "xxxxx")))
+      (should (equal (match-data) before)))))
+
+(ert-deftest zr-erc-completion-tab-aliases-insert-same-id ()
+  (let ((erc-modules nil)
+        (zr-erc-completion-rules zr-erc-completion-test--qqofficial-rules)
+        (erc-complete-functions '(zr-erc-completion-at-point))
+        (id "BB1E5A2E42781334X778FB2BCA7354C9"))
+    (dolist (input '("@xxxx" "@bb1e5a2" "hi @XXXX"))
+      (with-temp-buffer
+        (erc-mode)
+        (insert (propertize "<relay> hello\n" 'zr-erc-completion-context
+                            (list :sender (concat "xxxxx-" id "/qqofficial"))))
+        (setq erc-insert-marker (copy-marker (point)))
+        (insert "ERC> ")
+        (setq erc-input-marker (copy-marker (point)))
+        (insert input)
+        (erc-tab 1)
+        (should (equal (erc-user-input)
+                       (concat (if (string-prefix-p "hi " input) "hi " "")
+                               "@{" id "}")))
+        (search-backward "{")
+        (should (equal (get-text-property (point) 'zr-erc-mention)
+                       (list :text (concat "{" id "}") :label "xxxxx")))
+        (should-not (get-char-property (point) 'display))
+        (goto-char (point-max))
+        (insert " ")
+        (should-not (get-text-property (1- (point)) 'zr-erc-mention))))))
+
+(ert-deftest zr-erc-completion-partial-match-keeps-alias ()
+  (let ((erc-modules nil)
+        (zr-erc-completion-rules zr-erc-completion-test--qqofficial-rules)
+        (erc-complete-functions '(zr-erc-completion-at-point)))
+    (with-temp-buffer
+      (erc-mode)
+      (insert (propertize "<relay> one\n" 'zr-erc-completion-context
+                          '(:sender "xxxxx-AA1/qqofficial"))
+              (propertize "<relay> two\n" 'zr-erc-completion-context
+                          '(:sender "xxxxxy-AA2/qqofficial")))
+      (setq erc-insert-marker (copy-marker (point)))
+      (insert "ERC> ")
+      (setq erc-input-marker (copy-marker (point)))
+      (insert "@xxxx")
+      (erc-tab 1)
+      (should (equal (erc-user-input) "@xxxxx"))
+      (should-not (get-text-property (1- (point)) 'zr-erc-mention)))))
+
+(ert-deftest zr-erc-completion-duplicate-alias-keeps-newest-id ()
+  (let ((erc-modules nil)
+        (zr-erc-completion-rules zr-erc-completion-test--qqofficial-rules)
+        (erc-complete-functions '(zr-erc-completion-at-point)))
+    (with-temp-buffer
+      (erc-mode)
+      (insert (propertize "<relay> old\n" 'zr-erc-completion-context
+                          '(:sender "xxxxx-AA1/qqofficial"))
+              (propertize "<relay> new\n" 'zr-erc-completion-context
+                          '(:sender "xxxxx-AA2/qqofficial")))
+      (setq erc-insert-marker (copy-marker (point)))
+      (insert "ERC> ")
+      (setq erc-input-marker (copy-marker (point)))
+      (insert "@xxxx")
+      (erc-tab 1)
+      (should (equal (erc-user-input) "@{AA2}")))))
+
+(ert-deftest zr-erc-completion-invalid-insert-does-not-break ()
+  (dolist (text '("" "  " "bad\nname"))
+    (let ((zr-erc-completion-rules
+           (list (list :source 'sender :insert text :break t)
+                 '(:source body))))
+      (should (equal (zr-erc-completion--extract '(:sender "relay" :body "fallback"))
+                     '("fallback")))))
+  (let ((zr-erc-completion-rules '((:source sender :insert "ID" :label "bad\nname"))))
+    (let ((candidate (car (zr-erc-completion--extract '(:sender "relay")))))
+      (should (equal (get-text-property 0 'zr-erc-completion-insert candidate) "ID"))
+      (should-not (get-text-property 0 'zr-erc-completion-label candidate)))))
 
 (provide 'zr-erc-completion-test)
 ;;; zr-erc-completion-test.el ends here
