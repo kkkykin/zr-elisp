@@ -57,16 +57,6 @@
 (defvar-local zr-erc-reply--pending nil)
 (defvar-local zr-erc-reply--offered nil)
 
-(defun zr-erc-reply--escape (value)
-  "Encode VALUE for an IRCv3 tag."
-  (replace-regexp-in-string
-   "[; \\\\\r\n]"
-   (lambda (s)
-     (pcase s
-       (";" "\\:") (" " "\\s") ("\r" "\\r") ("\n" "\\n")
-       (_ "\\\\")))
-   value t t))
-
 (defun zr-erc-reply--parse-tags (original string)
   "Provide ERC's modern tag representation for STRING.
 Honor an explicit legacy format by calling ORIGINAL."
@@ -182,7 +172,7 @@ Pass FORCE and TARGET to ORIGINAL without bypassing ERC's send queue."
     (unless (zr-erc-reply--cap-p "message-tags")
       (user-error "This server has not acknowledged message-tags"))
     (let ((tag (concat (zr-erc-message-tag-name "+reply") "="
-                       (zr-erc-reply--escape (cdr zr-erc-reply--outgoing)))))
+                       (zr-erc-tag-escape (cdr zr-erc-reply--outgoing)))))
       (setq string (if (string-prefix-p "@" string)
                        (concat "@" tag ";" (substring string 1))
                      (concat "@" tag " " string)))))
@@ -338,7 +328,7 @@ split by ERC's length limit) references the same original message."
         ;; A reply body is text, never an ERC slash command.
         (erc-command-regexp "\\`\\b\\B")
         (inhibit-read-only t))
-    (erc-send-input text)))
+    (erc-send-input text t)))
 
 (defun zr-erc-reply--check ()
   "Check that point and this connection allow replying."
@@ -404,7 +394,11 @@ in-flight echoes cannot create duplicate messages when disabling."
                    (zr-erc-reply--servers))))
     (remove-hook zr-erc-reply--cap-hook #'zr-erc-reply--cap)
     (when (and (eq zr-erc-reply--cap-hook 'erc-server-CAP-functions)
-               (null erc-server-CAP-functions))
+               (null (default-value 'erc-server-CAP-functions))
+               (not (cl-some
+                     (lambda (buffer)
+                       (buffer-local-value 'erc-server-CAP-functions buffer))
+                     (zr-erc-reply--servers))))
       (remhash "CAP" erc-server-responses))
     (pcase-dolist (`(,hook ,function ,_depth) zr-erc-reply--hooks)
       (remove-hook hook function))

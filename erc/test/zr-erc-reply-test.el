@@ -9,6 +9,10 @@
 
 (require 'ert)
 (require 'cl-lib)
+(require 'erc-fill)
+(require 'zr-erc-stitch)
+(require 'zr-erc-completion)
+(require 'zr-erc-link)
 (eval-and-compile
   (load (expand-file-name "../zr-erc-reply.el"
                           (file-name-directory
@@ -18,7 +22,7 @@
         nil 'nomessage))
 
 (ert-deftest zr-erc-reply-tag-codec ()
-  (should (equal (zr-erc-reply--escape "a;b c\\d\r\n")
+  (should (equal (zr-erc-tag-escape "a;b c\\d\r\n")
                  "a\\:b\\sc\\\\d\\r\\n"))
   (should (equal (zr-erc-tag-unescape "a\\:b\\sc\\\\d\\r\\n\\z\\")
                  "a;b c\\d\r\nz"))
@@ -267,10 +271,13 @@
 
 (ert-deftest zr-erc-reply-live-ergo ()
   (skip-unless (getenv "ZR_ERC_REPLY_TEST_PORT"))
-  (require 'zr-erc-stitch)
-  (require 'zr-erc-completion)
-  (require 'zr-erc-link)
   (let ((erc-modules '(networks button fill stamp))
+        (zr-erc-stitch-rules
+         '((:end " <clipped message>\\'"
+            :start "\\`<clipped message> " :separator "")))
+        (zr-erc-completion-rules
+         '((:source sender :regexp "\\`\\(.+\\)-\\([0-9]+\\)/onebot\\'"
+            :groups (1 2))))
         (erc-server-auto-reconnect nil)
         (erc-flood-protect nil)
         (erc-server-flood-penalty 0)

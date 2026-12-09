@@ -25,7 +25,8 @@ After changing `erc-modules` in an existing session, run
 enabled through this list or earlier configuration, changing rules takes
 effect without another mode call. `zr-display` is buffer-local: add it
 to `erc-modules` before connecting, or run `M-x erc-zr-display-mode`
-in an existing conversation. `erc-update-modules` skips local modules.
+in an existing conversation. `zr-multiline` is also buffer-local.
+`erc-update-modules` skips local modules.
 
 `zr-erc-reply` implements the IRCv3 `+reply` tag. Put point on a message
 and run `M-x zr-erc-reply`. Replies show the original sender and an excerpt
@@ -109,6 +110,52 @@ Including urgency in the default name allows a rule's priority to change
 without reusing a category with a different importance. Groups and urgency
 reach both ERC's direct Android API and notifications routed through
 `zr-notify-mode`. Other notifications retain their own settings.
+
+## Multiline messages
+
+```elisp
+(require 'zr-erc-multiline)
+;; Enable in the current ERC channel or query buffer:
+(erc-zr-multiline-mode 1)
+```
+
+Use `C-q C-j` to insert a newline in the input area, or paste several lines,
+then press `RET` to send the whole message. To enable in all new ERC buffers,
+require the file and add `zr-multiline` to `erc-modules` before connecting.
+Existing buffers can use `M-x erc-zr-multiline-mode` without reconnecting.
+
+The module negotiates IRCv3 `batch` and `draft/multiline`, matching Ergo's
+implementation. Sending is enabled per buffer; receiving is necessarily shared
+by every buffer on the same connection. Other connections keep their own
+capability state. Unsupported servers use ERC's normal sending behavior.
+Disabling the last enabled buffer releases `draft/multiline`; the shared
+`batch` capability remains available to other modules.
+
+Explicit newlines, blank lines, trailing blank lines, and whitespace are retained.
+Long lines split at encoded character boundaries and use
+`draft/multiline-concat` so the receiver joins them without adding a newline.
+The whole batch occupies one ERC send-queue entry, after any older messages.
+The server's advertised `max-bytes` and `max-lines` limits are checked before
+clearing prompt input; exceeding a limit leaves the input available for editing.
+Ergo counts `max-lines` as wire fragments, including long-line continuations.
+
+A slash command on the first line retains its normal ERC meaning, including
+`/me`; slash-prefixed lines later in a chat message are literal text. Multiline
+CTCP sending is not supported. With `zr-reply` enabled, `zr-erc-reply` also sends
+multiline replies and places the reply tag on the opening batch. Incoming messages
+retain the batch's message ID, timestamp and reply tags. The module does not
+request `echo-message`; when it is active, batched messages appear on server echo.
+
+Incomplete, invalid or oversized incoming batches display their original
+fragments. Incoming resource limits are set in the server buffer:
+`zr-erc-multiline-timeout` (30 seconds), `zr-erc-multiline-max-bytes` (65536),
+`zr-erc-multiline-max-fragments` (256), and `zr-erc-multiline-max-batches` (16).
+
+```sh
+make test TEST_FILE=erc/test/zr-erc-multiline-test.el
+# Against an isolated local Ergo with multiline enabled:
+ZR_ERC_MULTILINE_TEST_PORT=6667 make test TEST_FILE=erc/test/zr-erc-multiline-test.el
+```
 
 ## Clipped messages
 
