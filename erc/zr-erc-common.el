@@ -3,7 +3,7 @@
 ;; Package-Requires: ((emacs "31.1"))
 ;;; Commentary:
 ;; Shared, side-effect-free metadata and rule helpers.  Selectors match
-;; regular expressions against :sender, :body, :text, :target, :server,
+;; regular expressions against :sender, :body, :rendered, :target, :server,
 ;; :network, or :tags ((TAG . REGEXP) ...).  A nil tag regexp means presence.
 ;;; Code:
 (require 'cl-lib)
@@ -98,16 +98,33 @@ Reject invalid tag names before constructing a protocol message."
     (when-let* ((id (cdr (assoc "msgid" (zr-erc-message-tags parsed)))))
       (list id))))
 
-(defun zr-erc-context (&optional parsed text)
-  "Return a rule context for PARSED and optionally rendered TEXT."
+(defun zr-erc-context (&optional parsed rendered)
+  "Return a rule context for PARSED and optionally RENDERED message text."
   (list :sender (and parsed (car (erc-parse-user (erc-response.sender parsed))))
         :body (and parsed (erc-response.contents parsed))
-        :text text :tags (zr-erc-message-tags parsed)
+        :rendered rendered :tags (zr-erc-message-tags parsed)
         :target (or (erc-default-target)
                     (and parsed (car (erc-response.command-args parsed))))
         :server erc-session-server
         :network (let ((network (erc-network)))
                    (and network (format "%s" network)))))
+
+(defun zr-erc-rule-sources (rule)
+  "Return RULE's ordered sources, defaulting to rendered.
+A source is a symbol or (:tag TAG); a list can contain multiple sources."
+  (let ((source (or (plist-get rule :source) 'rendered)))
+    (if (or (symbolp source) (eq (car source) :tag))
+        (list source)
+      source)))
+
+(defun zr-erc-source-value (source context)
+  "Return SOURCE's value in CONTEXT without combining different sources."
+  (pcase source
+    ((or 'sender 'body 'rendered 'input)
+     (plist-get context (intern (concat ":" (symbol-name source)))))
+    (`(:tag ,(and tag (pred stringp)))
+     (cdr (assoc tag (plist-get context :tags))))
+    (_ (error "Invalid ERC rule source: %S" source))))
 
 (defun zr-erc-selector-match-p (selector context)
   "Return non-nil if every condition in SELECTOR matches CONTEXT.

@@ -11,14 +11,17 @@
 (defgroup zr-erc-completion nil "Complete relayed names." :group 'erc)
 (defcustom zr-erc-completion-rules nil
   "Ordered extraction rules; collect candidates from all matching rules.
-Candidates keep rule and capture-group order, with duplicates removed.
+Candidates keep rule, source and capture-group order, with duplicates removed.
 When a rule yields valid candidates, :break non-nil stops further rules
 for that message, even if its candidates duplicate earlier ones.
 The default :break nil continues matching; rules yielding no valid
 candidates never stop matching.
 Each rule supports :selector (a `zr-erc-selector-match-p' selector),
-:source (sender, body, text, or (:tag TAG)), :regexp, and :groups (capture
-numbers, default \=(0)).  Without :regexp, the entire source is group 0.
+:source (sender, body, rendered, or (:tag TAG), default rendered), :regexp,
+and :groups (capture numbers, default \=(0)).  :source also accepts an ordered
+list such as (sender body (:tag \"+display-name\")).  Each source is matched
+independently; :break applies after all sources in the current rule.
+Without :regexp, the entire source is group 0.
 For example a tag-only rule is (:source (:tag \"+display-name\")).  Multiple
 groups let one relaymsg sender contribute both a display name and a numeric
 ID.  Optional :insert and :label strings expand regexp backreferences with
@@ -40,6 +43,31 @@ Only `zr-erc-completion-input-group' is replaced, so @ stays in the input."
   "Maximum number of history characters to examine per completion."
   :type 'integer :group 'zr-erc-completion)
 
+(defun zr-erc-completion--extract-source (rule value)
+  "Extract RULE's candidate names and templates from one source VALUE."
+  (let ((regexp (plist-get rule :regexp)))
+    (when (if regexp (string-match regexp value)
+            (set-match-data (list 0 (length value))) t)
+      (let ((insert (when-let* ((template (plist-get rule :insert)))
+                      (match-substitute-replacement template t nil value)))
+            (label (when-let* ((template (plist-get rule :label)))
+                     (match-substitute-replacement template t nil value))))
+        (when (or (null insert)
+                  (and (not (string-blank-p insert))
+                       (not (string-match-p "[[:cntrl:]]" insert))))
+          (setq label (and label (not (string-blank-p label))
+                           (not (string-match-p "[[:cntrl:]]" label)) label))
+          (delq nil
+                (mapcar (lambda (group)
+                          (when-let* ((name (match-string-no-properties group value))
+                                      ((not (string-blank-p name)))
+                                      ((not (string-match-p "[[:cntrl:]]" name))))
+                            (if (or insert label)
+                                (propertize name 'zr-erc-completion-insert insert
+                                            'zr-erc-completion-label label)
+                              name)))
+                        (or (plist-get rule :groups) '(0)))))))))
+
 (defun zr-erc-completion--extract (context)
   "Collect unique candidate names from CONTEXT, respecting each rule's :break."
   (save-match-data
@@ -47,35 +75,11 @@ Only `zr-erc-completion-input-group' is replaced, so @ stays in the input."
       (delete-dups
        (cl-loop
         for rule in zr-erc-completion-rules
-        for source = (or (plist-get rule :source) 'text)
-        for value = (if (consp source)
-                        (cdr (assoc (cadr source) (plist-get context :tags)))
-                      (plist-get context (intern (concat ":" (symbol-name source)))))
         for names =
-        (when (and value
-                   (zr-erc-selector-match-p (plist-get rule :selector) context))
-          (let ((regexp (plist-get rule :regexp)))
-            (when (if regexp (string-match regexp value)
-                    (set-match-data (list 0 (length value))) t)
-              (let ((insert (when-let* ((template (plist-get rule :insert)))
-                              (match-substitute-replacement template t nil value)))
-                    (label (when-let* ((template (plist-get rule :label)))
-                             (match-substitute-replacement template t nil value))))
-                (when (or (null insert)
-                          (and (not (string-blank-p insert))
-                               (not (string-match-p "[[:cntrl:]]" insert))))
-                  (setq label (and label (not (string-blank-p label))
-                                   (not (string-match-p "[[:cntrl:]]" label)) label))
-                  (delq nil
-                        (mapcar (lambda (group)
-                                  (when-let* ((name (match-string-no-properties group value))
-                                              ((not (string-blank-p name)))
-                                              ((not (string-match-p "[[:cntrl:]]" name))))
-                                    (if (or insert label)
-                                        (propertize name 'zr-erc-completion-insert insert
-                                                    'zr-erc-completion-label label)
-                                      name)))
-                                (or (plist-get rule :groups) '(0)))))))))
+        (when (zr-erc-selector-match-p (plist-get rule :selector) context)
+          (cl-loop for source in (zr-erc-rule-sources rule)
+                   for value = (zr-erc-source-value source context)
+                   when value nconc (zr-erc-completion--extract-source rule value)))
         nconc names into candidates
         when (and names (plist-get rule :break)) return candidates
         finally return candidates)))))

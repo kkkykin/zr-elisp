@@ -171,7 +171,7 @@
            '((:urgency low :group "General" :replaces-id 30)
              (:selector (:target "^#catcat$" :sender "^张三-123/onebot$"
                          :network "^TestNet$" :server "^irc\\.example$"
-                         :body "原文" :text "显示内容"
+                         :body "原文" :rendered "显示内容"
                          :tags (("relaymsg") ("+kind" . "^urgent$")))
               :urgency critical :group "Important" :replaces-id 42)
              (:selector (:sender "^other$") :notify nil))))

@@ -28,8 +28,9 @@ Each rule has an optional :selector understood by
 earlier ones.
 Non-nil :break stops after a matching rule.
 Selectors can match :target for channel or query names, :network, :server,
-:sender, :body, :text and :tags.  Sender identities and bodies come from the
-original message, before display replacements; :text is the formatted body.
+:sender, :body, :rendered and :tags.  Sender identities and bodies come from
+the original message, before display replacements; :rendered is the
+formatted body.
 Nil :selector matches every notification.  :notify defaults to t; nil
 suppresses matching notifications.  Our own echoes are always suppressed.
 Urgency defaults to normal.  Android's default group includes the network

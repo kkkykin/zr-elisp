@@ -5,12 +5,65 @@
 
 (defvar zr-erc-completion-test--rules
   '((:source sender :regexp "\\`\\(.+\\)-\\([0-9]+\\)/onebot\\'" :groups (1 2) :break t)
-    (:source text :regexp "^<\\(.+\\)-\\([0-9]+\\)/onebot> " :groups (1 2) :break t)
-    (:source text :regexp "^<\\([^>]+\\)> " :groups (1))))
+    (:source rendered :regexp "^<\\(.+\\)-\\([0-9]+\\)/onebot> " :groups (1 2) :break t)
+    (:source rendered :regexp "^<\\([^>]+\\)> " :groups (1))))
 
 (defconst zr-erc-completion-test--qqofficial-rules
   '((:source sender :regexp "\\`\\(.+\\)-\\([0-9A-Z]+\\)/qqofficial\\'"
      :groups (1 2) :insert "{\\2}" :label "\\1")))
+
+(ert-deftest zr-erc-completion-multiple-sources-preserve-order-and-templates ()
+  (let ((zr-erc-completion-rules
+         '((:source ((:tag "+missing") sender body rendered (:tag "+name"))
+            :regexp "\\`\\(.+\\)-\\([0-9]+\\)\\'" :groups (1 2)
+            :insert "{\\2}" :label "\\1")
+           (:source sender :regexp "\\`\\(.+\\)-" :groups (1)))))
+    (string-match "\\(outer\\)" "outer")
+    (let* ((before (match-data))
+           (candidates (zr-erc-completion--extract
+                        '(:sender "Alice-11" :body "Bob-22" :rendered "Alice-11"
+                          :tags (("+name" . "Carol-33"))))))
+      (should (equal candidates '("Alice" "11" "Bob" "22" "Carol" "33")))
+      (should (equal (mapcar (lambda (candidate)
+                              (get-text-property 0 'zr-erc-completion-insert candidate))
+                            candidates)
+                     '("{11}" "{11}" "{22}" "{22}" "{33}" "{33}")))
+      (should (equal (mapcar (lambda (candidate)
+                              (get-text-property 0 'zr-erc-completion-label candidate))
+                            candidates)
+                     '("Alice" "Alice" "Bob" "Bob" "Carol" "Carol")))
+      (should (equal (match-data) before)))))
+
+(ert-deftest zr-erc-completion-multiple-sources-break-after-whole-rule ()
+  (let ((zr-erc-completion-rules
+         '((:source (sender body (:tag "+name")) :break t)
+           (:source rendered))))
+    (should (equal (zr-erc-completion--extract
+                    '(:sender "Alice" :body "Bob" :rendered "fallback"
+                      :tags (("+name" . "Carol"))))
+                   '("Alice" "Bob" "Carol")))
+    (should (equal (zr-erc-completion--extract '(:sender "   " :body "\n" :rendered "fallback"))
+                   '("fallback"))))
+  (let ((zr-erc-completion-rules
+         '((:source sender)
+           (:source (sender body) :break t)
+           (:source rendered))))
+    ;; A duplicate first source must not prevent the other source from being read.
+    (should (equal (zr-erc-completion--extract
+                    '(:sender "Alice" :body "Bob" :rendered "fallback"))
+                   '("Alice" "Bob")))))
+
+(ert-deftest zr-erc-completion-rendered-default-and-selector ()
+  (let ((zr-erc-completion-rules '((:selector (:rendered "^<Alice>")))))
+    (should (equal (zr-erc-completion--extract '(:rendered "<Alice> hello"))
+                   '("<Alice> hello")))
+    (should-not (zr-erc-completion--extract '(:rendered "<Bob> hello"))))
+  (let ((zr-erc-completion-rules
+         '((:source (sender body) :selector (:sender "^Alice$") :break t)
+           (:source rendered))))
+    (should (equal (zr-erc-completion--extract
+                    '(:sender "Bob" :body "content" :rendered "fallback"))
+                   '("fallback")))))
 
 (ert-deftest zr-erc-completion-relay-sender-and-custom-groups ()
   (should-not zr-erc-completion-rules)

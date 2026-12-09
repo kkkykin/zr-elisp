@@ -9,7 +9,7 @@
 
 (defconst zr-erc-display-test--rules
   '((:selector (:sender "^nichi_bot$")
-     :source text :regexp "\\[\\([^]]+\\)\\]" :replace-sender "\\1")))
+     :source rendered :regexp "\\[\\([^]]+\\)\\]" :replace-sender "\\1")))
 
 (defun zr-erc-display-test--message (name)
   "Insert a relay message containing NAME and return its speaker position."
@@ -38,7 +38,7 @@
   (let ((erc-modules nil)
         (zr-erc-display-rules zr-erc-display-test--rules)
         (zr-erc-completion-rules
-         '((:source text :regexp "^<\\([^>]+\\)>" :groups (1)))))
+         '((:source rendered :regexp "^<\\([^>]+\\)>" :groups (1)))))
     (with-temp-buffer
       (erc-mode)
       (let* ((speaker (zr-erc-display-test--message "Sydney Dian"))
@@ -93,7 +93,7 @@
 (ert-deftest zr-erc-display-input-is-opt-in-and-toggleable ()
   (let ((erc-modules nil)
         ;; A history text rule must never apply to the input area.
-        (zr-erc-display-rules '((:source text :regexp "{[0-9A-Z]+}" :replace-text "wrong"))))
+        (zr-erc-display-rules '((:source rendered :regexp "{[0-9A-Z]+}" :replace-text "wrong"))))
     (with-temp-buffer
       (erc-mode)
       (erc-zr-display-mode 1)
@@ -188,6 +188,101 @@
       (with-temp-buffer
         (erc-mode)
         (should-not (memq #'zr-erc-display--input-changed after-change-functions))))))
+
+(ert-deftest zr-erc-display-multiple-sources-match-independently ()
+  (let* (calls
+         (zr-erc-display-rules
+          (list (list :source '((:tag "+missing") sender body rendered (:tag "+name"))
+                      :regexp "\\[\\([^]]+\\)\\]" :replace-sender "\\1"
+                      :replace-text
+                      (lambda (context)
+                        (push (list (plist-get context :source)
+                                    (aref (plist-get context :groups) 1)) calls)
+                        (string-match "other" "other")
+                        (concat "<" (aref (plist-get context :groups) 1) ">"))
+                      :break t)
+                '(:source sender :replace-sender "later"))))
+    (string-match "\\(outer\\)" "outer")
+    (let* ((before (match-data))
+           (result (zr-erc-display--match
+                    '(:sender "[Alice]" :body "[Bob] [Bill]" :rendered "prefix [Carol]"
+                      :tags (("+name" . "[Dave]")))))
+           (texts (plist-get result :texts)))
+      (should (equal (plist-get result :sender) "Alice"))
+      (should (equal (nreverse calls)
+                     '((sender "Alice") (body "Bob") (body "Bill")
+                       (rendered "Carol") ((:tag "+name") "Dave"))))
+      (should (equal (mapcar (lambda (item) (plist-get item :begin)) texts)
+                     '(0 0 6 7 0)))
+      (should (equal (mapcar (lambda (item) (plist-get item :source)) texts)
+                     '(sender body body rendered (:tag "+name"))))
+      (should (equal (match-data) before)))))
+
+(ert-deftest zr-erc-display-multiple-sources-invalid-matches-do-not-break ()
+  (let ((zr-erc-display-rules
+         '((:source (body (:tag "+missing")) :regexp "absent"
+            :replace-text "unused" :break t)
+           (:source sender :replace-sender "fallback"))))
+    (should (equal (plist-get (zr-erc-display--match '(:sender "bot" :body "hello")) :sender)
+                   "fallback")))
+  (let ((zr-erc-display-rules
+         '((:source (body rendered) :selector (:sender "^other$")
+            :replace-text "unused" :break t)
+           (:source sender :replace-sender "fallback"))))
+    (should (equal (plist-get (zr-erc-display--match
+                              '(:sender "bot" :body "hello" :rendered "hello")) :sender)
+                   "fallback"))))
+
+(ert-deftest zr-erc-display-multiple-sources-map-overlaps-in-source-order ()
+  (let ((erc-modules nil))
+    (dolist (sources '((body rendered) (rendered body)))
+      (let ((zr-erc-display-rules
+             (list (list :source sources :regexp "\\[Same\\]"
+                         :replace-text
+                         (lambda (context) (symbol-name (plist-get context :source)))))))
+        (with-temp-buffer
+          (erc-mode)
+          (erc-zr-display-mode 1)
+          (zr-erc-display-test--formatted "[Same] [Same]" "[Same] [Same]")
+          (setq erc-insert-marker (copy-marker (point-max)))
+          (goto-char (point-min))
+          (dotimes (_ 2)
+            (search-forward "[Same]")
+            (should (equal (get-char-property (- (point) 6) 'display)
+                           (symbol-name (car sources)))))
+          (should (= (length (overlays-in (point-min) (point-max))) 2)))))))
+
+(ert-deftest zr-erc-display-multiple-sources-input-opt-in-and-isolation ()
+  (let ((erc-modules nil)
+        (zr-erc-display-rules
+         '((:source (body rendered) :regexp "\\[\\([^]]+\\)\\]" :replace-text "<\\1>"))))
+    (with-temp-buffer
+      (erc-mode)
+      (erc-zr-display-mode 1)
+      (zr-erc-display-test--formatted "[Alice]" "[Alice]")
+      (setq erc-insert-marker (copy-marker (point-max)))
+      (insert "ERC> ")
+      (setq erc-input-marker (copy-marker (point)))
+      (insert "[Bob]")
+      (zr-erc-display-refresh)
+      (should-not (get-char-property erc-input-marker 'display))
+      (should-not (memq #'zr-erc-display--input-changed after-change-functions))
+      (setq zr-erc-display-rules
+            '((:source (body input) :regexp "\\[\\([^]]+\\)\\]" :replace-text "<\\1>")))
+      (zr-erc-display-refresh)
+      (should (memq #'zr-erc-display--input-changed after-change-functions))
+      (should (equal (get-char-property erc-input-marker 'display) "<Bob>"))
+      (goto-char (point-min))
+      (search-forward "[Alice]")
+      (should (equal (get-char-property (- (point) 7) 'display) "<Alice>"))
+      (goto-char (point-max))
+      (insert " [Carol]")
+      (should (equal (get-char-property (- (point) 7) 'display) "<Carol>"))
+      (should (equal (erc-user-input) "[Bob] [Carol]"))
+      (setq zr-erc-display-rules '((:source ((:tag "input") body) :replace-text "literal")))
+      (zr-erc-display-refresh)
+      (should-not (memq #'zr-erc-display--input-changed after-change-functions))
+      (should-not (get-char-property erc-input-marker 'display)))))
 
 (ert-deftest zr-erc-display-incoming-metadata ()
   (let ((erc-modules nil)
@@ -368,7 +463,7 @@
          '((:source body :regexp "\\(\\[\\([^]]+\\)\\]\\)" :replace-sender "\\2"
             :replace-text "")))
         (zr-erc-completion-rules
-         '((:source text :regexp "\\[\\([^]]+\\)\\]" :groups (1)))))
+         '((:source rendered :regexp "\\[\\([^]]+\\)\\]" :groups (1)))))
     (with-temp-buffer
       (erc-mode)
       (zr-erc-display-test--relay "a" "nami.yti")
@@ -421,7 +516,7 @@
 (ert-deftest zr-erc-display-hide-is-optional-and-bounded ()
   (let ((erc-modules nil)
         (zr-erc-display-rules
-         '((:source text :regexp "\\[\\([^]]+\\)\\]" :replace-text "" :replace-sender "\\1"))))
+         '((:source rendered :regexp "\\[\\([^]]+\\)\\]" :replace-text "" :replace-sender "\\1"))))
     (with-temp-buffer
       (erc-mode)
       (let ((speaker (zr-erc-display-test--message "First")))
@@ -446,7 +541,7 @@
         (should-not (overlays-in (point-min) (point-max)))
         ;; Without :replace-text only the nickname is replaced.
         (setq-local zr-erc-display-rules
-                    '((:source text :regexp "\\[\\([^]]+\\)\\]" :replace-sender "\\1")))
+                    '((:source rendered :regexp "\\[\\([^]]+\\)\\]" :replace-sender "\\1")))
         (zr-erc-display-refresh)
         (should (= (length (overlays-in (point-min) (point-max))) 1))))))
 
@@ -698,7 +793,7 @@
 (ert-deftest zr-erc-display-formatted-text-spans-wrapped-message ()
   (let ((erc-modules nil)
         (zr-erc-display-rules
-         '((:source text :regexp "first\n +second" :replace-text "joined"))))
+         '((:source rendered :regexp "first\n +second" :replace-text "joined"))))
     (with-temp-buffer
       (erc-mode)
       (erc-zr-display-mode 1)
@@ -722,16 +817,16 @@
   (let ((erc-modules nil)
         (erc-zr-reply-mode t)
         (zr-erc-display-rules
-         '((:source text :regexp "\\[Same\\]\n\\'" :replace-text "unused"))))
+         '((:source rendered :regexp "\\[Same\\]\n\\'" :replace-text "unused"))))
     (with-temp-buffer
       (erc-mode)
       (erc-zr-display-mode 1)
       (zr-erc-display-test--formatted "[Same] then [Same]" "[Same] then [Same]" "a")
       (let ((child (zr-erc-display-test--relay "b" "Reply" "a")))
-        ;; A source-text match including ERC's final newline is outside the body.
+        ;; A source-rendered match including ERC's final newline is outside the body.
         (should-not (overlays-in child (point-max)))
         (setq-local zr-erc-display-rules
-                    '((:source text :regexp "\\[Same\\]$" :replace-text "LAST")))
+                    '((:source rendered :regexp "\\[Same\\]$" :replace-text "LAST")))
         (zr-erc-display-refresh)
         (goto-char child)
         (search-forward "[Same]")
@@ -1153,7 +1248,7 @@ Measure a separate buffer containing the literal rendered text."
 (ert-deftest zr-erc-display-repeated-text-overlays-and-replies ()
   (let ((erc-modules nil)
         (erc-zr-reply-mode t))
-    (dolist (source '(body text))
+    (dolist (source '(body rendered))
       (let ((zr-erc-display-rules
              (list (list :source source :regexp "\\[Same\\]" :replace-text "ALL")
                    ;; Later overlapping candidates must not override this rule.

@@ -15,14 +15,16 @@
   "Ordered display rules for speaker names and message text.
 Rules are evaluated in order.  When a rule yields a replacement,
 evaluation stops if that rule specifies :break non-nil; otherwise
-subsequent rules continue to be evaluated.  Each regexp rule processes all
-non-overlapping matches from left to right before :break takes effect.
+subsequent rules continue to be evaluated.  Each rule processes its sources
+in order and their non-overlapping matches from left to right before :break
+takes effect.
 The first effective sender replacement sets the displayed nickname.
-Text replacements are applied in rule and match order, skipping overlapping
+Text replacements follow rule, source and match order, skipping overlapping
 ranges.  All rules match the original source, before display changes.
 Each rule supports :selector (a `zr-erc-selector-match-p' selector),
-:source (sender, body, text, input, or (:tag TAG), default text), :break
-(default nil), and an optional :regexp.
+:source (sender, body, rendered, input, or (:tag TAG), default rendered),
+:break (default nil), and an optional :regexp.  :source also accepts an ordered
+list such as (body input (:tag \"+name\")).  Each source is matched independently.
 :replace-sender and :replace-text are optional strings or functions.
 Strings use `replace-match' backreferences, with case preserved.  Functions
 receive the original context plus :source, :value and a :groups vector
@@ -36,12 +38,12 @@ Tag and sender sources support nickname replacement only.  Without :regexp,
 the entire source is group 0.  Empty matches cannot replace text.
 Nonempty sender replacements containing controls or only whitespace are
 rejected.  Sender and text replacements work independently.
-Use text rules for history whose original metadata ERC has already removed.
+Use rendered rules for history whose original metadata ERC has already removed.
 Tag sources use values after `zr-erc-message-tag-receive-remap'.
-Input is processed only by explicit :source input rules, which support
-:replace-text.  Input callbacks also receive :label when the entire match
-is a completed token carrying valid zr-erc-mention metadata.  This metadata
-is a plist with :text (the original token) and :label (its nickname).
+Input is processed only by rules explicitly including input in :source.
+This source supports :replace-text.  Input callbacks also receive :label
+when the entire match is a completed token carrying valid zr-erc-mention
+metadata, a plist with :text (the original token) and :label (its nickname).
 Input overlays refresh on edits only when input rules are configured;
 point movement never changes the display.  Disabling the mode removes
 overlays in both history and input, preserving the original text and labels.
@@ -65,8 +67,9 @@ Nil disables display changes.  This option supports buffer-local values."
   "Return replacement descriptors for matching rules in `zr-erc-display-rules'.
 Evaluate rules in order.  When a rule yields a sender or text replacement,
 stop evaluating further rules if the rule has :break non-nil; otherwise
-continue matching.  Process all non-overlapping matches of each rule before
-stopping.  The first effective sender replacement sets :sender.
+continue matching.  Process all sources and their non-overlapping matches
+of each rule before stopping.  The first effective sender replacement
+sets :sender.
 All effective text replacements are collected in rule and match order."
   (save-match-data
     (let ((case-fold-search nil)
@@ -74,58 +77,56 @@ All effective text replacements are collected in rule and match order."
       (cl-loop
        for rule in zr-erc-display-rules
        until stopped
-       for source = (or (plist-get rule :source) 'text)
-       for value = (if (consp source)
-                       (cdr (assoc (cadr source) (plist-get context :tags)))
-                     (plist-get context (intern (concat ":" (symbol-name source)))))
-       when (and value (zr-erc-selector-match-p (plist-get rule :selector) context))
+       when (zr-erc-selector-match-p (plist-get rule :selector) context)
        do
-       (let ((regexp (plist-get rule :regexp))
-             (pos 0))
-         (while (and (<= pos (length value))
-                     (if regexp (string-match regexp value pos)
-                       (set-match-data (list 0 (length value))) t))
-           (let* ((groups (vconcat
-                           (cl-loop for group below
-                                    (max (/ (length (match-data)) 2)
-                                         (if regexp (1+ (regexp-opt-depth regexp)) 1))
-                                    collect (match-string-no-properties group value))))
-                  (begin (match-beginning 0))
-                  (end (match-end 0))
-                  (mention (and (eq source 'input) (< begin end)
-                                (get-text-property begin 'zr-erc-mention value)))
-                  (label (and mention
-                              (equal (plist-get mention :text)
-                                     (substring-no-properties value begin end))
-                              (plist-get mention :label)))
-                  (data (append (list :source source :value (substring-no-properties value)
-                                      :groups groups :label label)
-                                context))
-                  (name (unless (eq source 'input)
-                          (zr-erc-display--replacement
-                           (plist-get rule :replace-sender) data value)))
-                  (text (zr-erc-display--replacement
-                         (plist-get rule :replace-text) data value)))
-             ;; Advance past empty matches; without a regexp, match only once.
-             (setq pos (if (and regexp (< begin end)) end (1+ end)))
-             (setq name (and name
-                             (or (string-empty-p name) (not (string-blank-p name)))
-                             (not (string-match-p "[[:cntrl:]]" name)) name))
-             (when (= begin end) (setq text nil))
-             (let ((effective nil))
-               (when name
-                 (unless sender
-                   (setq sender name
-                         sender-info (list :source source :value value
-                                           :begin begin :end end)))
-                 (setq effective t))
-               (when text
-                 (push (list :text text :source source :value value
-                             :begin begin :end end)
-                       texts)
-                 (setq effective t))
-               (when (and effective (plist-get rule :break))
-                 (setq stopped t)))))))
+       (let (effective)
+         (dolist (source (zr-erc-rule-sources rule))
+           (when-let* ((value (zr-erc-source-value source context)))
+             (let ((regexp (plist-get rule :regexp))
+                   (pos 0))
+               (while (and (<= pos (length value))
+                           (if regexp (string-match regexp value pos)
+                             (set-match-data (list 0 (length value))) t))
+                 (let* ((groups (vconcat
+                                 (cl-loop for group below
+                                          (max (/ (length (match-data)) 2)
+                                               (if regexp (1+ (regexp-opt-depth regexp)) 1))
+                                          collect (match-string-no-properties group value))))
+                        (begin (match-beginning 0))
+                        (end (match-end 0))
+                        (mention (and (eq source 'input) (< begin end)
+                                      (get-text-property begin 'zr-erc-mention value)))
+                        (label (and mention
+                                    (equal (plist-get mention :text)
+                                           (substring-no-properties value begin end))
+                                    (plist-get mention :label)))
+                        (data (append (list :source source :value (substring-no-properties value)
+                                            :groups groups :label label)
+                                      context))
+                        (name (unless (eq source 'input)
+                                (zr-erc-display--replacement
+                                 (plist-get rule :replace-sender) data value)))
+                        (text (zr-erc-display--replacement
+                               (plist-get rule :replace-text) data value)))
+                   ;; Advance past empty matches; without a regexp, match only once.
+                   (setq pos (if (and regexp (< begin end)) end (1+ end)))
+                   (setq name (and name
+                                   (or (string-empty-p name) (not (string-blank-p name)))
+                                   (not (string-match-p "[[:cntrl:]]" name)) name))
+                   (when (= begin end) (setq text nil))
+                   (when name
+                     (unless sender
+                       (setq sender name
+                             sender-info (list :source source :value value
+                                               :begin begin :end end)))
+                     (setq effective t))
+                   (when text
+                     (push (list :text text :source source :value value
+                                 :begin begin :end end)
+                           texts)
+                     (setq effective t)))))))
+         (when (and effective (plist-get rule :break))
+           (setq stopped t))))
       (when (or sender texts)
         (let* ((all-texts (nreverse texts))
                (first-text (car all-texts))
@@ -193,7 +194,7 @@ of the original rendered message.  Other source types have no body range."
         (end (plist-get result :end)))
     (pcase (plist-get result :source)
       ('body (list value begin end))
-      ('text
+      ('rendered
        (when body
          (let* ((content-end (zr-erc-display--content-end value))
                 (offset (- content-end (length body))))
@@ -271,7 +272,7 @@ never search for a repeated match fragment."
   (let ((shown (if (and (not reference) (eq (plist-get result :source) 'body))
                    (zr-erc-display--body-display-text start end)
                  (buffer-substring-no-properties start end))))
-    (if (and (not reference) (memq (plist-get result :source) '(text input)))
+    (if (and (not reference) (memq (plist-get result :source) '(rendered input)))
         (when (and (string= shown (plist-get result :value))
                    (<= sender-end (+ start (plist-get result :begin))))
           (cons (+ start (plist-get result :begin))
@@ -389,7 +390,7 @@ never search for a repeated match fragment."
 (defun zr-erc-display--input-rules-p ()
   "Return non-nil when display is enabled with explicit input rules."
   (and (bound-and-true-p erc-zr-display-mode)
-       (cl-some (lambda (rule) (eq (plist-get rule :source) 'input))
+       (cl-some (lambda (rule) (memq 'input (zr-erc-rule-sources rule)))
                 zr-erc-display-rules)))
 
 (defun zr-erc-display--render-input ()

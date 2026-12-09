@@ -71,9 +71,9 @@ Alternatively, require the file and add `match`, `notifications` and
 `zr-erc-notifications-rules` uses the same `:selector` as other zr-erc
 modules. Conditions in one selector must all match; string fields use
 case-sensitive Emacs regexps. Selectors can combine `:target` (channel or
-query), `:sender` (nickname), `:network`, `:server`, `:body`, `:text`, and
+query), `:sender` (nickname), `:network`, `:server`, `:body`, `:rendered`, and
 `:tags`. Sender, body and tags come from the original IRC message, before
-display replacements; `:text` is the formatted notification body. Rules
+display replacements; `:rendered` is the formatted notification body. Rules
 without a selector match every notification. Later matching rules override
 only fields they explicitly specify; `:break t` stops after a matching rule.
 The rules also support `setq-local` in a conversation buffer.
@@ -145,8 +145,8 @@ CTCP actions are not collected.
 (setq zr-erc-completion-rules
       '((:source sender
          :regexp "\\`\\(.+\\)-\\([0-9]+\\)/onebot\\'" :groups (1 2) :break t)
-        (:source text :regexp "^<\\(.+\\)-\\([0-9]+\\)/onebot> " :groups (1 2) :break t)
-        (:source text :regexp "^<\\([^>]+\\)> " :groups (1))))
+        (:source rendered :regexp "^<\\(.+\\)-\\([0-9]+\\)/onebot> " :groups (1 2) :break t)
+        (:source rendered :regexp "^<\\([^>]+\\)> " :groups (1))))
 ```
 
 `zr-erc-completion-rules` defaults to nil. With rules configured, for
@@ -162,7 +162,7 @@ All parts are configurable with buffer-local options:
             '((:source (:tag "+display-name"))
               (:source sender
                :regexp "\\`\\(.+\\)-\\([0-9]+\\)/onebot\\'" :groups (1 2) :break t)
-              (:source text :regexp "^<\\([^>]+\\)> " :groups (1))))
+              (:source rendered :regexp "^<\\([^>]+\\)> " :groups (1))))
 ```
 
 Rules collect candidates in order, removing duplicates while keeping the first
@@ -176,6 +176,24 @@ name with the sender's name and numeric ID. `:groups (2)` extracts only the ID.
 selectors as stitching. `zr-erc-completion-input-regexp` and
 `zr-erc-completion-input-group` control the trigger and the portion replaced.
 `zr-erc-completion-history-limit` bounds the amount of history scanned.
+
+`:source` accepts one source or an ordered list, including nested tag sources:
+
+```elisp
+(setq-local zr-erc-completion-rules
+            '((:source ((:tag "+display-name") sender))))
+```
+
+Each source is matched independently using the same regexp, groups and
+templates. Candidates retain rule, source and capture-group order, with
+duplicates removed. A rule with `:break t` processes all of its sources
+before stopping later rules; missing sources and unsuccessful matches are
+skipped. Sources are never concatenated, and captures from one source do
+not carry over to another.
+
+The formatted message source is named `rendered`, and remains the default
+when `:source` is omitted. Its context and selector key is `:rendered`.
+Use these names in place of the former `text` source and `:text` context key.
 
 Candidates match without regard to case. Optional `:insert` and `:label`
 templates use regexp backreferences, preserving the original case. `:groups`
@@ -220,8 +238,17 @@ example above as `@xxxxx`, explicitly add a `:source input` rule:
 (erc-zr-display-mode 1)
 ```
 
-Input rules match the complete input after `erc-input-marker`; ordinary
-history rules never apply to input, and input rules never apply to history.
+The input source matches the complete input after `erc-input-marker`.
+Only sources explicitly listed in a rule are processed; including `input`
+enables input handling, while the other sources continue to match history.
+For example, one rule can replace links in both history bodies and input:
+
+```elisp
+(setq-local zr-erc-display-rules
+            '((:source (body input)
+               :regexp "https?://[^[:space:]]+" :replace-text "[链接]")))
+```
+
 Input replacements use the same strings, functions, rule order and `:break`
 behavior as history text replacements. Callbacks receive `:label` when the
 entire regexp match is a completed token with valid nickname metadata.
@@ -251,15 +278,19 @@ For `<nichi_bot> [nami.yti] 强大v5`, the nickname becomes `nami.yti` and
 the matched prefix `[nami.yti] ` is hidden, leaving `<nami.yti> 强大v5`.
 Both `:replace-sender` and `:replace-text` are optional: nil or omitted means
 no change, while an empty string hides that part. Rules are evaluated in order.
-Each regexp rule processes all non-overlapping matches from left to right
-against the original source. For example, a URL rule replaces every URL in
+Each rule processes its sources in order, matching every source independently.
+Regexp matches within a source are processed from left to right against the
+original value. For example, a URL rule replaces every URL in
 the message. Use an anchored regexp when only a message prefix should match.
 By default, matching rules continue to be evaluated (`:break nil`), allowing
 separate rules for speaker renaming and text replacement. Specify `:break t` on
-a rule to stop evaluating further rules after processing all of its matches,
-if it yields a replacement. The first effective sender replacement sets the
-nickname; text replacements apply in rule and match order, skipping overlapping
-ranges. Matching rules with neither action are skipped.
+a rule to stop evaluating further rules after processing all of its sources
+and matches, if it yields a replacement. The first effective sender replacement
+sets the nickname; text replacements follow rule, source and match order,
+skipping overlapping
+ranges. When multiple sources map to the same buffer range, the first
+successfully mapped replacement wins. Matching rules with neither action
+are skipped.
 
 String replacements use Emacs `replace-match` backreferences: `"\\1"` selects
 group 1, `"\\&"` selects the full match, and `"user: \\1"` adds a prefix.
@@ -276,9 +307,11 @@ Use captures to preserve or rearrange parts of that match:
 ```
 
 Either replacement may instead be a function receiving a context plist. It
-contains the original `:sender`, `:body`, `:text`, `:tags`, `:target`, `:server`
+contains the original `:sender`, `:body`, `:rendered`, `:tags`, `:target`, `:server`
 and `:network`, plus `:source` (the selected source), `:value` (its full string),
 and `:groups` (a vector of captures, starting with the complete match at 0).
+The callback's `:source` is the concrete source being matched, even when
+the rule specifies a source list.
 Unmatched optional groups are nil. Callbacks run for each match, using that
 match's captures. Each callback receives its own context copy and need not
 depend on dynamic match data. Return nil for no change or
@@ -300,7 +333,7 @@ containing control characters or only whitespace are rejected. Rules retain
 the full source and match offsets; replacement never searches for another
 occurrence of the matched fragment. Position mapping depends on the source:
 
-- `text`: use offsets in the complete retained formatted message, including
+- `rendered`: use offsets in the complete retained formatted message, including
   wrapped lines, after verifying that it still matches the buffer text.
 - `body`: verify the complete raw body at the end of the rendered message,
   either as-is or with IRC controls removed, before mapping its offsets.
@@ -311,7 +344,7 @@ occurrence of the matched fragment. Position mapping depends on the source:
   run are not replaced.
 - Reply references: verify the visible excerpt against the corresponding
   prefix of the original body, using the reply module's control conversion.
-  A match extending beyond the truncated excerpt is not replaced. `text`
+  A match extending beyond the truncated excerpt is not replaced. `rendered`
   offsets are usable when the original raw body is an exact suffix of that
   source text.
 
@@ -341,11 +374,12 @@ the other modules:
 | Source | Contents |
 | --- | --- |
 | `body` | Original message body, possibly with IRC formatting controls; no sender or tags. |
-| `text` (default) | ERC's formatted buffer text, usually nickname and body, without display overlays or the reply reference prefix; no protocol tags. |
+| `rendered` (default) | ERC's formatted buffer text, usually nickname and body, without display overlays or the reply reference prefix; no protocol tags. |
+| `input` | Current input after `erc-input-marker`; only used when explicitly included in display rules. |
 | `sender` | Original IRC nickname, without the user/host suffix. |
 | `(:tag "+display-name")` | The decoded tag value after receive remapping. |
 
-Use `text` for history whose original body metadata is no longer available.
+Use `rendered` for history whose original body metadata is no longer available.
 For such history, the fallback text is the retained line containing the
 speaker; formatting, timestamps and wrapping may affect its contents.
 History without ERC speaker properties cannot be transformed.
