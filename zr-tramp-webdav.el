@@ -187,13 +187,6 @@ project discovery must use cached metadata.")
                (encode-coding-string
                 (concat (car credentials) ":" (cdr credentials)) 'utf-8) t)))))
 
-(defun zr-tramp-webdav--http-request (file method url headers data)
-  "Send METHOD to URL with HEADERS and byte DATA for FILE."
-  (condition-case err
-      (zr-http-request-sync url :options (zr-tramp-webdav--http-options file)
-                            :method method :headers headers :body data)
-    (zr-http-error (signal 'file-error (cdr err)))))
-
 (defun zr-tramp-webdav--read-bytes (file)
   "Read FILE as an unibyte string."
   (with-temp-buffer
@@ -238,31 +231,51 @@ that have already answered."
       (funcall zr-tramp-webdav-http-options file)
     zr-tramp-webdav-http-options))
 
-(defun zr-tramp-webdav--extra-headers (file)
-  "Return HTTP headers configured for FILE."
-  (zr-http--check-headers
-   (plist-get (zr-http-options zr-http-default-options
-                              (zr-tramp-webdav--http-options file)) :headers)))
-
-(defun zr-tramp-webdav--request-headers (file headers &optional authorization-function)
-  "Merge HEADERS with FILE's configured headers and known credentials.
+(defun zr-tramp-webdav--request-headers (vec headers options &optional authorization-function)
+  "Merge HEADERS with configured OPTIONS and known credentials for VEC.
 AUTHORIZATION-FUNCTION, if supplied, looks up credentials for a TRAMP vector."
   (let* ((headers (zr-tramp-webdav--merge-headers
-                   headers (zr-tramp-webdav--extra-headers file)
+                   headers (zr-http--check-headers (plist-get options :headers))
                    '(("Accept-Encoding" . "identity"))))
          (authorization (unless (assoc-string "Authorization" headers t)
-                          (funcall (or authorization-function #'zr-tramp-webdav--authorization)
-                                   (tramp-dissect-file-name file)))))
+                          (funcall (or authorization-function #'zr-tramp-webdav--authorization) vec))))
     (if authorization (cons (cons "Authorization" authorization) headers) headers)))
+
+(defun zr-tramp-webdav--http-request (file method url headers data)
+  "Send METHOD for FILE to URL with HEADERS and byte DATA.
+Retry with Basic credentials if the server requests them."
+  (let* ((vec (tramp-dissect-file-name (expand-file-name file)))
+         (options (zr-http-request-options url (zr-tramp-webdav--http-options file)
+                                           (list :method method :body data :callback nil)))
+         (headers (zr-tramp-webdav--request-headers vec headers options)))
+    (condition-case err
+        (cl-labels ((send (request-headers)
+                      (zr-http--wait
+                       (zr-http--request url (plist-put options :headers request-headers)))))
+          (let ((response (send headers)))
+            (if-let* (((= (plist-get response :status) 401))
+                      ((not (zr-tramp-webdav--header headers "Authorization")))
+                      ((let ((case-fold-search t))
+                         (string-match-p
+                          "\\bbasic\\b" (or (zr-tramp-webdav--header
+                                            (plist-get response :headers) "www-authenticate") ""))))
+                      (authorization (zr-tramp-webdav--authorization vec t)))
+                (send (cons (cons "Authorization" authorization) headers))
+              response)))
+      (zr-http-error (signal 'file-error (cdr err))))))
+
+(defun zr-tramp-webdav--same-origin-url-p (url origin)
+  "Whether URL addresses ORIGIN without embedded credentials."
+  (when url
+    (let ((parsed (url-generic-parse-url url)))
+      (and (equal origin (zr-tramp-webdav--origin url))
+           (not (url-user parsed)) (not (url-password parsed))))))
 
 (defun zr-tramp-webdav--redirect-url (response origin redirects file)
   "Validate RESPONSE's redirect against ORIGIN and REDIRECTS for FILE."
   (let* ((location (zr-tramp-webdav--header (plist-get response :headers) "location"))
-         (next (and location (url-expand-file-name location (plist-get response :url))))
-         (parsed (and next (url-generic-parse-url next))))
-    (unless (and next (< redirects 5)
-                 (equal origin (zr-tramp-webdav--origin next))
-                 (not (url-user parsed)) (not (url-password parsed)))
+         (next (and location (url-expand-file-name location (plist-get response :url)))))
+    (unless (and (< redirects 5) (zr-tramp-webdav--same-origin-url-p next origin))
       (signal 'file-error (list "Unsafe or excessive WebDAV redirect" file)))
     next))
 
@@ -271,27 +284,14 @@ AUTHORIZATION-FUNCTION, if supplied, looks up credentials for a TRAMP vector."
   (let* ((vec (tramp-dissect-file-name (expand-file-name file)))
          (url (zr-tramp-webdav--url vec))
          (origin (zr-tramp-webdav--origin url))
-         (headers (zr-tramp-webdav--request-headers file headers))
-         (authorization (zr-tramp-webdav--header headers "Authorization"))
          (redirects 0)
-         response finished)
-    (while (not finished)
-      (setq response (zr-tramp-webdav--http-request file method url headers data))
-      (let ((status (plist-get response :status)))
-        (cond
-         ((and (= status 401) (not authorization)
-               (let ((case-fold-search t))
-                 (string-match-p
-                  "\\bbasic\\b" (or (zr-tramp-webdav--header
-                                        (plist-get response :headers)
-                                        "www-authenticate") "")))
-               (setq authorization (zr-tramp-webdav--authorization vec t)))
-          (push (cons "Authorization" authorization) headers))
-         ((memq status '(301 302 307 308))
-          (setq url (zr-tramp-webdav--redirect-url
-                     (plist-put response :url url) origin redirects file)
-                redirects (1+ redirects)))
-         (t (setq finished t)))))
+         response)
+    (while (progn
+             (setq response (zr-tramp-webdav--http-request file method url headers data))
+             (memq (plist-get response :status) '(301 302 307 308)))
+      (setq url (zr-tramp-webdav--redirect-url
+                 (plist-put response :url url) origin redirects file)
+            redirects (1+ redirects)))
     (when (= (plist-get response :status) 401)
       (remhash (tramp-make-tramp-file-name vec 'noloc) zr-tramp-webdav--passwords))
     (plist-put response :url url)))
@@ -305,9 +305,8 @@ Reuse known credentials without prompting from a process callback."
          (key (tramp-make-tramp-file-name vec 'noloc))
          (url (zr-tramp-webdav--url vec))
          (origin (zr-tramp-webdav--origin url))
-         (headers (zr-tramp-webdav--request-headers file headers authorization-function))
-         (options (zr-http-options zr-http-default-options
-                                   (zr-tramp-webdav--http-options file)))
+         (http-defaults zr-http-default-options)
+         (http-options (zr-tramp-webdav--http-options file))
          (redirects 0)
          request done)
     (cl-labels
@@ -320,49 +319,55 @@ Reuse known credentials without prompting from a process callback."
              (when (and response (= (plist-get response :status) 401))
                (remhash key zr-tramp-webdav--passwords))
              (funcall callback response error)))
+         (receive (response error)
+           (unless done
+             (if error
+                 (finish nil (list 'file-error error file))
+               (condition-case err
+                   (if (memq (plist-get response :status) '(301 302 307 308))
+                       (progn
+                         (setq url (zr-tramp-webdav--redirect-url response origin redirects file)
+                               redirects (1+ redirects))
+                         (send))
+                     (finish response nil))
+                 (error (finish nil err))))))
          (send ()
-           (setq request
-                 (zr-http-request
-                  url :options options :method method :headers headers :body data
-                  :callback
-                  (lambda (response error)
-                    (unless done
-                      (if error
-                          (finish nil (list 'file-error error file))
-                        (condition-case err
-                            (if (memq (plist-get response :status) '(301 302 307 308))
-                                (progn
-                                  (setq url (zr-tramp-webdav--redirect-url
-                                             response origin redirects file)
-                                        redirects (1+ redirects))
-                                  (send))
-                              (finish response nil))
-                          (error (finish nil err))))))))))
+           (let* ((options (let ((zr-http-default-options http-defaults))
+                             (zr-http-request-options
+                              url http-options (list :method method :body data :callback #'receive))))
+                  (headers (zr-tramp-webdav--request-headers vec headers options authorization-function)))
+             (setq request (zr-http--request url (plist-put options :headers headers))))))
       (send)
       (lambda ()
         (unless done
           (finish nil '(quit "WebDAV request cancelled"))
           (zr-http-cancel request))))))
 
-(defun zr-tramp-webdav-http-request (file &optional resolve)
+(defun zr-tramp-webdav-http-request (file &optional resolve redirect)
   "Return (URL . HEADERS) for another HTTP client to access WebDAV FILE.
-A GET of URL reads FILE and a PUT replaces it.  HEADERS holds :headers
-from `zr-tramp-webdav-http-options' and known Basic credentials.
+A GET of URL reads FILE and a PUT replaces it.  HEADERS holds configured
+HTTP headers for URL and known Basic credentials.
 With RESOLVE, send a HEAD request first, following same-origin redirects
-and allowing authentication.  Otherwise nothing prompts.  Clients must
-still prevent subsequent redirects from forwarding these headers."
-  (let* ((response (when resolve (zr-tramp-webdav--request file "HEAD")))
-         (vec (tramp-dissect-file-name (expand-file-name file)))
-         (headers (zr-tramp-webdav--merge-headers
-                   (zr-tramp-webdav--extra-headers file)))
-         (authorization (and (not (assoc-string "Authorization" headers t))
-                             (zr-tramp-webdav--authorization vec))))
+and allowing authentication.  Otherwise nothing prompts.  With REDIRECT,
+use this same-origin URL for the headers and returned URL when RESOLVE is
+nil.  Clients must still check redirects before sending the headers."
+  (let ((response (when resolve (zr-tramp-webdav--request file "HEAD"))))
     (when (and response (not (<= 200 (plist-get response :status) 299)))
       (zr-tramp-webdav--http-error response file))
-    (cons (if response (plist-get response :url) (zr-tramp-webdav--url vec))
-          (if authorization
-              (append headers (list (cons "Authorization" authorization)))
-            headers))))
+    (let* ((vec (tramp-dissect-file-name (expand-file-name file)))
+           (original (zr-tramp-webdav--url vec))
+           (url (or (plist-get response :url) redirect original)))
+      (when (and redirect (not resolve)
+                 (not (zr-tramp-webdav--same-origin-url-p url (zr-tramp-webdav--origin original))))
+        (signal 'file-error (list "Unsafe WebDAV redirect" file)))
+      (let* ((options (zr-http-request-options url (zr-tramp-webdav--http-options file)))
+             (headers (zr-tramp-webdav--merge-headers
+                       (zr-http--check-headers (plist-get options :headers))))
+             (authorization (unless (assoc-string "Authorization" headers t)
+                              (zr-tramp-webdav--authorization vec))))
+        (cons url (if authorization
+                      (append headers (list (cons "Authorization" authorization)))
+                    headers))))))
 
 (defun zr-tramp-webdav--http-error (response file &optional exclusive)
   "Signal an appropriate file error for RESPONSE concerning FILE.

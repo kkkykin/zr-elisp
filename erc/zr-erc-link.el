@@ -275,7 +275,7 @@ CALLBACK receives the downloaded file and ITEM, or nil and ITEM on failure."
   (let* ((rule (plist-get item :rule))
          (overrides (cl-loop for key in '(:proxy :timeout :max-bytes)
                              when (plist-member rule key) append (list key (plist-get rule key))))
-         (options (zr-http-options zr-http-default-options zr-erc-link-http-options overrides))
+         (options (zr-http-options zr-erc-link-http-options overrides))
          (headers (zr-erc-link--headers item))
          (job (make-zr-erc-link--job
                :buffer (current-buffer) :item item

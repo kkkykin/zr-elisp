@@ -1399,7 +1399,7 @@ INPUT may be a page or source for programmatic callers; nil renders the task."
 ;;; Remote files
 
 (declare-function zr-tramp-webdav-http-request "zr-tramp-webdav"
-                  (file &optional resolve))
+                  (file &optional resolve redirect))
 (declare-function zr-tramp-rcrc-http-request "zr-tramp-rcrc"
                   (file &optional upload))
 
@@ -1413,12 +1413,13 @@ INPUT may be a page or source for programmatic callers; nil renders the task."
                      file)))
     method))
 
-(defun zr-ffmpeg--remote-request (file &optional upload resolve)
+(defun zr-ffmpeg--remote-request (file &optional upload resolve redirect)
   "Return (URL . HEADERS) that read remote FILE over HTTP(S), or UPLOAD it.
-With RESOLVE, resolve WebDAV input redirects through the backend first."
+With RESOLVE, resolve WebDAV input redirects through the backend first.
+REDIRECT is a WebDAV upload redirect URL, if any."
   (if (equal (zr-ffmpeg--remote-backend file) "rcrc")
       (zr-tramp-rcrc-http-request file upload)
-    (zr-tramp-webdav-http-request file resolve)))
+    (zr-tramp-webdav-http-request file resolve redirect)))
 
 (defun zr-ffmpeg--input-argv (source)
   "Return the FFmpeg arguments that open input SOURCE with -i.
@@ -1525,7 +1526,7 @@ more files, which belong next to REMOTE."
 Call CALLBACK with non-nil only after an HTTP 2xx response.
 OVERWRITE permits replacement; otherwise WebDAV uses exclusive creation.
 URL and REDIRECTS track retries after same-origin redirects."
-  (let* ((request (zr-ffmpeg--remote-request remote t))
+  (let* ((request (zr-ffmpeg--remote-request remote t nil url))
          (url (or url (car request)))
          (redirects (or redirects 0))
          (rcrc (equal (file-remote-p remote 'method) "rcrc"))

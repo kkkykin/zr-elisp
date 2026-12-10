@@ -200,8 +200,11 @@ Emacs，`C-g` 可中止等待和退出。`zr-shadowfile-copy-on-exit` 设为 nil
 `auth-source` 提供。后台复制使用已配置或当前会话已输入的凭据，不在完成回调中
 询问密码；可先配置 `auth-source`，或同步访问目标一次取得会话凭据。
 
-HTTP 客户端请求统一使用 `zr-http`，需要本机安装 curl。全局默认、包级
-`*-http-options`、单次请求参数按顺序覆盖，显式 nil 也会覆盖默认值：
+HTTP 客户端请求统一使用 `zr-http`，需要本机安装 curl。内置默认、全局
+`zr-http-default-options`、包级 `*-http-options`、单次请求参数依次合并。
+同一个键取后面的值，显式 `nil` 也参与覆盖。`zr-http-default-options`
+可以是 plist，也可以是接收 HTTP(S) URL 并返回 plist 的函数。
+函数返回 `nil` 时使用其他层的选项。
 
 ```elisp
 (setq zr-http-default-options
@@ -227,8 +230,8 @@ HTTP 客户端请求统一使用 `zr-http`，需要本机安装 curl。全局默
 `zr-tramp-rcrc-http-options`、`zr-tramp-webdav-http-options`、
 `zr-ffmpeg-http-options`、`zr-erc-link-http-options`、
 `zr-erc-upload-http-options` 和 `nnopds-http-options`。
-Headers 按名称忽略大小写合并；字段值 nil 删除继承字段，`:headers nil`
-清空继承的 headers；`:curl-arguments` 则整体覆盖。curl 程序路径用
+`:headers` 按名称忽略大小写合并。字段值为 `nil` 时删除继承字段，
+`:headers nil` 清空继承的 headers。`:curl-arguments` 则整体覆盖。curl 程序路径用
 `:curl-program` 配置。额外参数用于代理、证书、协议版本等传输设置；
 请求方法、body、上传和输出使用结构化选项。
 

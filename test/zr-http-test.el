@@ -120,6 +120,33 @@
         (when (buffer-live-p source) (kill-buffer source))
         (when request (zr-http-cancel request))))))
 
+(ert-deftest zr-http-resolves-default-options-for-each-url ()
+  (zr-http-test--server
+    (let* ((matched (concat url "/inspect"))
+           (unmatched (concat url "/bytes"))
+           calls
+           (zr-http-default-options
+            (lambda (url)
+              (push url calls)
+              (when (equal url matched)
+                '(:method "POST" :headers (("X-Global" . "global")
+                                           ("X-Override" . "global")
+                                           ("X-Delete" . "global"))))))
+           (response (zr-http-request-sync
+                      matched :proxy nil :method "GET"
+                      :options '(:method "PUT" :headers (("X-Package" . "package")
+                                                        ("x-override" . "package")))
+                      :headers '(("X-Override" . "request") ("x-delete" . nil))))
+           (data (json-parse-string (plist-get response :body) :object-type 'alist))
+           (headers (alist-get 'headers data)))
+      (should (equal (alist-get 'method data) "GET"))
+      (should (equal (alist-get 'X-Global headers) "global"))
+      (should (equal (alist-get 'X-Package headers) "package"))
+      (should (equal (alist-get 'X-Override headers) "request"))
+      (should-not (alist-get 'X-Delete headers))
+      (should (= 200 (plist-get (zr-http-request-sync unmatched :proxy nil) :status)))
+      (should (equal (nreverse calls) (list matched unmatched))))))
+
 (ert-deftest zr-http-staged-downloads-and-streaming-limits ()
   (zr-http-test--server
     (zr-test-with-temp-directory

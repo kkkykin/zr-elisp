@@ -1150,6 +1150,38 @@
           (should-error (zr-tramp-webdav-test--copy-async remote download) :type 'file-error)
           (should (equal (zr-tramp-webdav--read-bytes download) "Retained")))))))
 
+(ert-deftest zr-tramp-webdav-url-defaults-follow-redirects ()
+  (zr-tramp-webdav-test--with-server
+    (zr-test-with-temp-directory
+      (let* ((source (concat root "redirect-source"))
+             (target (concat root "redirect-target"))
+             (download (expand-file-name "download.txt"))
+             (defaults zr-http-default-options)
+             (zr-http-default-options
+              (lambda (url)
+                (append defaults
+                        (when (string-suffix-p "/redirect-source" url)
+                          '(:headers (("Authorization" . "Bearer fixture"))))))))
+        (write-region "redirected" nil target nil 'silent)
+        (should (equal (zr-tramp-webdav-test--contents source) "redirected"))
+        (let ((request (zr-tramp-webdav-http-request source t)))
+          (should (equal request (zr-tramp-webdav-http-request target)))
+          (should-not (cdr request)))
+        (should (zr-tramp-webdav-test--copy-async source download))
+        (should (equal (zr-tramp-webdav-test--contents download) "redirected"))
+        (let* ((response (zr-http-request-sync (format "http://127.0.0.1:%s/__test__/requests" port)))
+               (requests (json-parse-string (plist-get response :body)
+                                            :object-type 'alist :array-type 'list))
+               (source-path (file-local-name source))
+               (target-path (file-local-name target))
+               (gets (cl-loop for request in requests
+                              for path = (alist-get 'path request)
+                              when (and (equal (alist-get 'method request) "GET")
+                                        (member path (list source-path target-path)))
+                              collect (cons path (alist-get 'authorization request)))))
+          (should (equal gets (list (cons source-path t) (cons target-path :false)
+                                    (cons source-path t) (cons target-path :false)))))))))
+
 (ert-deftest zr-tramp-webdav-async-copy-cancel-timeout-and-startup-errors-finish-once ()
   (zr-tramp-webdav-test--with-server
     (zr-test-with-temp-directory

@@ -10,9 +10,10 @@
 ;; and allowing process output, timers and quit.  `zr-http-cancel' finishes a
 ;; pending request exactly once and releases its resources.
 ;;
-;; Options override `zr-http-default-options': package options go in :options,
-;; followed by explicit request keywords.  Headers merge case-insensitively;
-;; a nil field removes an inherited header, and :headers nil clears them all.
+;; `zr-http-default-options' can be a plist or a function of the request URL.
+;; Package options in :options override defaults, followed by explicit request
+;; keywords.  Headers merge case-insensitively.  A nil field removes an
+;; inherited header, and :headers nil clears them all.
 ;; Other options, including :curl-arguments, are replaced as a whole.
 ;; Bodies are byte strings.  Responses contain :status, :headers, :url and
 ;; :body, or :file when :output-file is supplied.  HTTP error statuses are
@@ -35,6 +36,9 @@
 (defcustom zr-http-default-options
   '(:curl-program "curl" :timeout 30 :proxy inherit)
   "Default HTTP options, overridden by package and request options.
+Either a plist or a function called with the request URL string and
+returning an option plist.  A nil result adds no overrides.
+
 Supported keys:
   :curl-program      Local curl executable.
   :curl-arguments    Extra transport arguments, as a list of strings.
@@ -56,7 +60,8 @@ HTTP statuses, including 4xx/5xx, are returned to callers.  Redirects are
 returned without following them.  Extra curl arguments must not configure
 requests, retries, output, or additional transfers; use the structured keys.
 Options are captured when a request starts, including buffer-local settings."
-  :type 'sexp :group 'zr-http)
+  :type '(choice (function :tag "Function of URL") (sexp :tag "Property list"))
+  :group 'zr-http)
 
 (cl-defstruct (zr-http-request (:constructor zr-http--make-request))
   process done response error callback timer buffers files output-file body-file
@@ -90,6 +95,14 @@ Validate the resulting headers and proxy before callers allocate resources."
     (when (plist-member result :proxy)
       (zr-http--proxy (plist-get result :proxy)))
     result))
+
+(defun zr-http-request-options (url &rest layers)
+  "Merge the built-in defaults, configured defaults for URL, and LAYERS."
+  (apply #'zr-http-options '(:curl-program "curl" :timeout 30 :proxy inherit)
+         (if (functionp zr-http-default-options)
+             (funcall zr-http-default-options url)
+           zr-http-default-options)
+         layers))
 
 (defun zr-http--check-headers (headers)
   "Validate HEADERS and return fields with non-nil values."
@@ -366,17 +379,10 @@ Report persistent errors without interrupting request completion."
         (setf (zr-http-request-timer request)
               (run-at-time timeout nil (lambda () (zr-http--finish request nil "HTTP request timed out"))))))))
 
-(defun zr-http-request (url &rest arguments)
-  "Request URL asynchronously, returning a cancellable request handle.
-ARGUMENTS are request option keywords, with :options for package defaults
-and :callback for a function called exactly once with (RESPONSE ERROR).
-Options are captured before starting.  Validation/startup failures are
-signaled synchronously; an established request reports transport errors
-through its callback.  See `zr-http-default-options' for supported keys."
-  (let* ((options (zr-http-options '(:curl-program "curl" :timeout 30 :proxy inherit)
-                                  zr-http-default-options (plist-get arguments :options) arguments))
-         (request (zr-http--make-request :url url :bytes 0 :callback (plist-get options :callback)
-                                         :max-bytes (plist-get options :max-bytes))))
+(defun zr-http--request (url options)
+  "Start a request for URL using fully merged OPTIONS."
+  (let ((request (zr-http--make-request :url url :bytes 0 :callback (plist-get options :callback)
+                                        :max-bytes (plist-get options :max-bytes))))
     (cl-loop for (key _value) on options by #'cddr
              unless (memq key '(:options :callback :curl-program :curl-arguments :timeout :connect-timeout
                                :proxy :headers :method :body :upload-file :form :auth :max-bytes :output-file))
@@ -389,18 +395,30 @@ through its callback.  See `zr-http-default-options' for supported keys."
        (signal (car err) (cdr err))))
     request))
 
+(defun zr-http-request (url &rest arguments)
+  "Request URL asynchronously, returning a cancellable request handle.
+ARGUMENTS are request option keywords, with :options for package defaults
+and :callback for a function called exactly once with (RESPONSE ERROR).
+Options are captured before starting.  Validation/startup failures are
+signaled synchronously.  An established request reports transport errors
+through its callback.  See `zr-http-default-options' for supported keys."
+  (zr-http--request url (zr-http-request-options url (plist-get arguments :options) arguments)))
+
+(defun zr-http--wait (request)
+  "Wait for REQUEST, cancelling it if the wait is interrupted."
+  (save-excursion
+    (unwind-protect
+        (progn
+          (while (not (zr-http-request-done request)) (accept-process-output nil 0.05))
+          (when-let* ((error (zr-http-request-error request))) (signal 'zr-http-error (list error)))
+          (zr-http-request-response request))
+      (zr-http-cancel request))))
+
 (defun zr-http-request-sync (url &rest arguments)
   "Request URL with ARGUMENTS and wait for its response.
 Transport failures are signaled as `zr-http-error'; HTTP statuses are
 returned unchanged.  Quit cancels the request and removes staging files."
-  (let ((request (apply #'zr-http-request url (append arguments '(:callback nil)))))
-    (save-excursion
-      (unwind-protect
-          (progn
-            (while (not (zr-http-request-done request)) (accept-process-output nil 0.05))
-            (when-let* ((error (zr-http-request-error request))) (signal 'zr-http-error (list error)))
-            (zr-http-request-response request))
-        (zr-http-cancel request)))))
+  (zr-http--wait (apply #'zr-http-request url (append arguments '(:callback nil)))))
 
 (define-error 'zr-http-error "HTTP transport failed")
 

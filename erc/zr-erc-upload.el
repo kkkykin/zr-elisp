@@ -212,12 +212,15 @@ Use an inline URL for supported images and a GET download URL otherwise."
 (defun zr-erc-upload--tmp0-signed (form ttl callback)
   "Upload FORM to tmp0 and return a signed GET link with lifetime TTL.
 Return a cancellation function covering both HTTP requests."
-  (let ((http-options (zr-http-options zr-http-default-options zr-erc-upload-http-options))
+  (let ((http-defaults (if (functionp zr-http-default-options)
+                           zr-http-default-options
+                         (copy-tree zr-http-default-options)))
+        (http-options (copy-tree zr-erc-upload-http-options))
         cancel cancelled)
     (cl-labels
         ((request
           (url done &rest arguments)
-          (let ((zr-http-default-options nil)
+          (let ((zr-http-default-options http-defaults)
                 (zr-erc-upload-http-options http-options)
                 finished)
             (let ((stop
