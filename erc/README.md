@@ -151,8 +151,8 @@ key, customize the ERC map after loading common, for example:
   (keymap-set erc-mode-map "C-c C-r" #'zr-erc-context-action))
 ```
 
-In the compose buffer, `C-c C-s` writes the edited draft back to the original
-ERC input area; press `RET` there to send it.
+In the compose buffer, `C-x C-s` writes the edited draft back to the original
+ERC input area. Press `RET` there to send it.
 `M-x zr-erc-multiline-compose-cancel` cancels editing and retains
 the original input. Repeating `M-RET` in the conversation reopens its existing editor.
 If the connection, target or original input changes independently, finishing
@@ -176,8 +176,8 @@ association. Org and Markdown source are returned unchanged; neither is exported
 Compose buffers add completion providers to `completion-at-point-functions`.
 Use `complete-symbol` (`C-M-i`) to complete from the original conversation's
 members, channels, history and `zr-erc-completion-rules`, including insertion
-templates and mention labels. The compose keymap only binds `C-c C-s`;
-other keys retain their major-mode bindings, including Org's `TAB` cycling.
+templates and mention labels. The compose keymap only binds `C-x C-s`.
+Other keys retain their major-mode bindings, including Org's `TAB` cycling.
 Clipboard uploads (`yank-media`) and `zr-erc-upload-file` also work, using the
 conversation's upload settings. Completed links are inserted at the position
 where uploading started, even when the cursor or selected buffer has moved.

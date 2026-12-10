@@ -13,7 +13,7 @@
 ;; Write a reply in ERC's input area, then put point on the original
 ;; message and use M-x zr-erc-reply or M-RET to send it.  Input is literal
 ;; text, including a leading slash.  With zr-multiline, M-RET in the input
-;; area opens its editor; C-c C-s returns the draft before choosing a reply.
+;; area opens its editor.  C-x C-s returns the draft before choosing a reply.
 ;; Reply annotations are buttons: RET or mouse-2 visits the original
 ;; message.  M-x zr-erc-reply-jump also works anywhere in a reply.
 ;; The sender and a short excerpt are visible without following the button:

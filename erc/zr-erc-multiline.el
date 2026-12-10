@@ -66,7 +66,7 @@ without exporting or sending it."
 
 (defvar zr-erc-multiline-compose-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "C-c C-s") #'zr-erc-multiline-compose-finish)
+    (define-key map (kbd "C-x C-s") #'zr-erc-multiline-compose-finish)
     map)
   "Keymap used alongside the compose buffer's major mode.")
 
@@ -125,7 +125,7 @@ without exporting or sending it."
   (setq-local zr-erc-multiline--compose-context context
               zr-erc-input-source (zr-erc-multiline--compose-source context)
               header-line-format
-              (format "Edit %s — C-c C-s: return draft"
+              (format "Edit %s — C-x C-s: return draft"
                       (zr-erc-multiline--compose-target context)))
   (zr-erc-multiline-compose-mode 1)
   (add-hook 'completion-at-point-functions #'zr-erc-completion-at-point -90 t)

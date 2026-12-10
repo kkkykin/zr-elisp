@@ -327,8 +327,9 @@
         (with-current-buffer editor
           (should (eq major-mode 'org-mode))
           (should (eq zr-erc-input-source source))
-          (should (eq (key-binding (kbd "C-c C-s")) #'zr-erc-multiline-compose-finish))
-          (dolist (key '("TAB" "M-RET" "C-M-i" "C-c C-c" "C-c C-k" "C-x C-s"))
+          (should (eq (key-binding (kbd "C-x C-s")) #'zr-erc-multiline-compose-finish))
+          (should (string-match-p "C-x C-s" header-line-format))
+          (dolist (key '("TAB" "M-RET" "C-M-i" "C-c C-c" "C-c C-k" "C-c C-s"))
             (let ((expected (let ((zr-erc-multiline-compose-mode nil))
                               (key-binding (kbd key)))))
               (should (eq (key-binding (kbd key)) expected))))
@@ -339,7 +340,7 @@
         (save-current-buffer (should (eq (zr-erc-multiline-edit) editor)))
         (should (equal (erc-user-input) "draft\n  tail\n"))
         (with-current-buffer editor
-          (call-interactively (key-binding (kbd "C-c C-s")))))
+          (call-interactively (key-binding (kbd "C-x C-s")))))
       (should-not (buffer-live-p editor))
       (should-not zr-erc-multiline--compose-buffer)
       (should (equal (erc-user-input) "draft\n  tail\n@{abc}"))
@@ -396,7 +397,7 @@
                   (setq editor (buffer-local-value 'zr-erc-multiline--compose-buffer source)))
                 (with-current-buffer editor
                   (erase-buffer) (insert text)
-                  (call-interactively (key-binding (kbd "C-c C-s")))))
+                  (call-interactively (key-binding (kbd "C-x C-s")))))
               (should-not (buffer-live-p editor))
               (should (equal (erc-user-input) text))
               (should-not erc-server-flood-queue)
