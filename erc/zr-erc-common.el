@@ -195,5 +195,24 @@ everything.  Matching does not disturb the caller's match data."
                     (string-match-p pattern value))))))
       match)))
 
+(defun zr-erc--align-wrap-lines ()
+  "Align physical continuation lines in the narrowed `fill-wrap' message.
+Keep ERC's text prefixes uniform so its native refiller still recognizes
+the complete message.  Skip the speaker's first line, including any reply
+annotation or margin timestamp before it, and use the wrap prefix for the
+remaining lines without changing their text or original indentation."
+  (remove-overlays (point-min) (point-max) 'zr-erc-wrap-lines t)
+  (when-let* (((bound-and-true-p erc-fill-wrap-mode))
+              (speaker (text-property-not-all (point-min) (point-max) 'erc--speaker nil))
+              (prefix (get-text-property speaker 'wrap-prefix)))
+    (save-excursion
+      (goto-char speaker)
+      (forward-line)
+      (when (< (point) (1- (point-max)))
+        (let ((overlay (make-overlay (point) (1- (point-max)) nil t nil)))
+          (overlay-put overlay 'zr-erc-wrap-lines t)
+          (overlay-put overlay 'evaporate t)
+          (overlay-put overlay 'line-prefix prefix))))))
+
 (provide 'zr-erc-common)
 ;;; zr-erc-common.el ends here

@@ -168,7 +168,8 @@ without inserting line breaks or revisiting consecutive-speaker detection."
                     ;; Prefixes must be absent while ERC measures the text.
                     (remove-text-properties (point-min) (point-max)
                                             '(line-prefix nil wrap-prefix nil))
-                    (erc-fill-wrap))))
+                    (erc-fill-wrap)
+                    (zr-erc--align-wrap-lines))))
               (setq pos end))))))))
 
 (defun zr-erc-display--overlay (start end text &optional sender)

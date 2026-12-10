@@ -131,6 +131,46 @@
       (should (string-empty-p (erc-user-input)))
       (erc-zr-multiline-mode -1))))
 
+(ert-deftest zr-erc-multiline-wrap-incoming-and-local-echo ()
+  (dolist (outgoing '(nil t))
+    (zr-erc-multiline-test--with-server
+      (let ((erc-fill-mode t)
+            (erc--fill-wrap-scrolltobottom-exempt-p t)
+            (erc-fill-wrap-merge nil)
+            (text "first\n\n  second\nlast\n"))
+        (erc-fill-wrap-mode 1)
+        (erc-zr-multiline-mode 1)
+        (add-hook 'erc-insert-modify-hook #'erc-fill nil t)
+        (add-hook 'erc-send-modify-hook #'erc-fill nil t)
+        (if outgoing
+            (let ((inhibit-read-only t))
+              (zr-erc-multiline--send (make-erc-input :string text :sendp t :insertp t)))
+          (let ((erc--msg-props
+                 (map-into `((erc--msg . PRIVMSG) (erc--spkr . "alice")
+                             (erc--pfx . ,#'erc--pfx-skip-spkr-fwd)
+                             (erc--ts . ,(current-time)))
+                           'hash-table)))
+            (erc-insert-line
+             (concat "<" (propertize "alice" 'erc--speaker "alice") "> "
+                     (zr-erc-multiline--hard-newlines text) "\n")
+             (current-buffer))))
+        (let* ((end (marker-position erc-insert-marker))
+               (original (buffer-substring-no-properties (point-min) end)))
+          (should (string-suffix-p (concat text "\n") original))
+          (dotimes (_ 2)
+            (save-excursion
+              (goto-char (point-min))
+              (search-forward "first\n" end)
+              (while (< (point) (1- end))
+                (should (equal (get-char-property (point) 'line-prefix)
+                               '(space :width erc-fill--wrap-value)))
+                (forward-line)))
+            (erc-fill-wrap-refill-buffer nil))
+          (should (equal (buffer-substring-no-properties (point-min) end) original)))
+        (erc-zr-multiline-mode -1)
+        (should-not (memq #'zr-erc--align-wrap-lines erc-insert-post-hook))
+        (should-not (memq #'zr-erc--align-wrap-lines erc-send-post-hook))))))
+
 (ert-deftest zr-erc-multiline-over-limit-keeps-prompt-and-sends-nothing ()
   (zr-erc-multiline-test--with-server
     (let ((erc-accidental-paste-threshold-seconds nil))

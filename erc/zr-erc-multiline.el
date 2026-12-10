@@ -11,6 +11,7 @@
 ;; Reception is connection-wide because IRC capabilities are connection-wide.
 ;; Implements draft/multiline as used by Ergo, including concat fragments,
 ;; blank lines, capability limits, and reply tags on the opening BATCH.
+;; With fill-wrap, align physical continuation lines with the message body.
 ;; Unsupported servers retain ERC's ordinary sending behavior.
 
 ;;; Code:
@@ -668,6 +669,8 @@ independently.  Pending uploads must finish or be cancelled first."
                      (symbol-value hook)))))
     (add-hook 'erc--input-review-functions #'zr-erc-multiline--prepare -90 t)
     (add-hook 'erc-pre-send-functions #'zr-erc-multiline--send 90 t)
+    (add-hook 'erc-insert-post-hook #'zr-erc--align-wrap-lines 90 t)
+    (add-hook 'erc-send-post-hook #'zr-erc--align-wrap-lines 90 t)
     (add-hook 'kill-buffer-hook #'zr-erc-multiline--unregister 90 t))
   ;; Local modules are enabled before erc-open assigns erc-server-process.
   (if erc--updating-modules-p
@@ -680,6 +683,8 @@ independently.  Pending uploads must finish or be cancelled first."
   (remove-hook 'erc--setup-buffer-hook #'zr-erc-multiline--register t)
   (remove-hook 'erc--input-review-functions #'zr-erc-multiline--prepare t)
   (remove-hook 'erc-pre-send-functions #'zr-erc-multiline--send t)
+  (remove-hook 'erc-insert-post-hook #'zr-erc--align-wrap-lines t)
+  (remove-hook 'erc-send-post-hook #'zr-erc--align-wrap-lines t)
   (remove-hook 'kill-buffer-hook #'zr-erc-multiline--unregister t)
   (pcase-dolist (`(,hook ,localp ,value ,replacements) zr-erc-multiline--saved-hooks)
     (let ((restored (mapcar (lambda (function)

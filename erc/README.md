@@ -504,6 +504,9 @@ width without inserting newlines, so hidden body prefixes and replacement
 text take their displayed width. `zr-display` remeasures the first-line
 indentation after applying overlays, including renamed speakers in reply
 references. Refreshing rules or disabling display also updates indentation.
+With `zr-multiline` or `zr-display`, physical continuation lines align with
+the body column as well, preserving blank lines and the original indentation.
+This alignment survives ERC's native refilling and indentation adjustments.
 
 Configure this before connecting:
 

@@ -931,14 +931,15 @@
            ,@body)
        (erc-zr-reply-mode -1))))
 
-(defun zr-erc-display-test--wrapped (name &optional id parent outgoing)
+(defun zr-erc-display-test--wrapped (name &optional id parent outgoing text)
   "Insert a relay from NAME with optional ID and PARENT through ERC hooks.
-OUTGOING inserts a locally sent reply instead.  Retain ERC's message metadata
+OUTGOING inserts a locally sent reply instead.  TEXT overrides the relay body.
+Retain ERC's message metadata
 after the post hook, as `erc-insert-line' does."
   (goto-char (point-max))
   (let* ((start (point))
          (sender (if outgoing "me" "bot"))
-         (body (concat "[" name "] hello"))
+         (body (or text (concat "[" name "] hello")))
          (erc--msg-props (make-hash-table))
          (erc-message-parsed
           (make-erc-response
@@ -971,6 +972,75 @@ Measure a separate buffer containing the literal rendered text."
                  (insert text)
                  (erc-fill--wrap-measure (point-min) (point-max)))))
     `(space :width (- erc-fill--wrap-value ,width))))
+
+(ert-deftest zr-erc-display-wrap-multiline-refresh-and-native-refill ()
+  (dolist (erc-fill-wrap-use-pixels '(nil t))
+    (dolist (stamp-function '(nil erc-insert-timestamp-left erc-insert-timestamp-right))
+      (zr-erc-display-test--with-wrap
+        (let ((erc-timestamp-only-if-changed-flag nil)
+              (zr-erc-display-rules
+               '((:source body :regexp "\\[\\([^]]+\\)\\] "
+                  :replace-sender "\\1" :replace-text ""))))
+          (when stamp-function
+            (add-hook 'erc-insert-post-hook
+                      (lambda () (funcall stamp-function (copy-sequence "[00:00]"))) 70 t))
+          (erc-zr-display-mode 1)
+          (let* ((start (zr-erc-display-test--wrapped
+                         "Alias" "multiline" nil nil "[Alias] first\n\n  second\nlast\n"))
+                 (end (marker-position erc-insert-marker))
+                 (original (buffer-substring-no-properties start end)))
+            (zr-erc-display-test--wrapped "Next")
+            (dolist (action '(refresh refill repair nudge disable enable))
+              (pcase action
+                ('refresh (dotimes (_ 2) (zr-erc-display-refresh)))
+                ('refill (erc-fill-wrap-refill-buffer nil))
+                ('repair (erc-fill-wrap-refill-buffer t))
+                ('nudge (erc-fill--wrap-nudge 3))
+                ('disable (erc-zr-display-mode -1))
+                ('enable (erc-zr-display-mode 1)))
+              (should (equal (get-char-property start 'line-prefix)
+                             (zr-erc-display-test--wrap-prefix
+                              (if erc-zr-display-mode "<Alias> " "<bot> "))))
+              ;; Uniform text properties keep native refilling on message boundaries.
+              (should-not (text-property-not-all start (1- end) 'line-prefix
+                                                (get-text-property start 'line-prefix)))
+              (save-excursion
+                (goto-char start)
+                (search-forward "first\n" end)
+                (while (< (point) (1- end))
+                  (should (equal (get-char-property (point) 'line-prefix)
+                                 '(space :width erc-fill--wrap-value)))
+                  (should (equal (get-char-property (point) 'wrap-prefix)
+                                 '(space :width erc-fill--wrap-value)))
+                  (forward-line)))
+              (should (equal (buffer-substring-no-properties start end) original)))))))))
+
+(ert-deftest zr-erc-display-wrap-multiline-replies ()
+  (dolist (outgoing '(nil t))
+    (zr-erc-display-test--with-wrap
+      (let ((zr-erc-display-rules
+             '((:source body :regexp "\\[\\([^]]+\\)\\] "
+                :replace-sender "\\1" :replace-text ""))))
+        (erc-zr-display-mode 1)
+        (zr-erc-display-test--wrapped "Parent" "parent")
+        (let* ((start (zr-erc-display-test--wrapped
+                       "Child" "child" "parent" outgoing "[Child] first\n  second\nlast"))
+               (body (1+ (button-end (button-at start))))
+               (original (buffer-substring-no-properties start (point-max))))
+          (dotimes (_ 2)
+            (should (equal (get-char-property start 'line-prefix)
+                           '(space :width erc-fill--wrap-value)))
+            (should (equal (get-char-property body 'line-prefix)
+                           (zr-erc-display-test--wrap-prefix
+                            (if outgoing "<me> " "<Child> "))))
+            (save-excursion
+              (goto-char body)
+              (search-forward "\n")
+              (should (equal (get-char-property (point) 'line-prefix)
+                             '(space :width erc-fill--wrap-value))))
+            (erc-fill-wrap-refill-buffer nil)
+            (zr-erc-display-refresh))
+          (should (equal (buffer-substring-no-properties start (point-max)) original)))))))
 
 (ert-deftest zr-erc-display-wrap-width-refresh-and-restore ()
   (dolist (erc-fill-wrap-use-pixels '(nil t))
