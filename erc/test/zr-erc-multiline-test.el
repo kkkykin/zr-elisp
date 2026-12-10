@@ -310,33 +310,162 @@
       (should (eq (key-binding (kbd "M-RET")) #'zr-erc-context-action))
       (should-error (zr-erc-context-action) :type 'user-error))))
 
-(ert-deftest zr-erc-context-action-history-replies-and-retains-draft ()
+(ert-deftest zr-erc-context-action-history-sends-input-as-reply ()
   (zr-erc-multiline-test--with-server
     (setq erc-channel-users (make-hash-table :test #'equal))
     (erc-display-message nil nil (current-buffer)
                          (propertize "previous message" 'zr-erc-reply-msgid "original"
                                      'zr-erc-reply-summary "Alice: previous message"))
-    (goto-char (point-max)) (insert "draft still here")
+    (goto-char (point-max)) (insert "/join #literal-reply")
     (goto-char (point-min))
     (search-forward "previous message") (backward-char 1)
-    (let (prompt)
-      (unwind-protect
-          (progn
-            (erc-zr-reply-mode 1)
-            (setq zr-erc-reply--caps (list "message-tags"))
-            (should-not erc-zr-multiline-mode)
-            (cl-letf (((symbol-function 'read-string)
-                       (lambda (text &rest _) (setq prompt text) "reply from history")))
-              (call-interactively (key-binding (kbd "M-RET"))))
-            (should (equal prompt "Reply to Alice: previous message: ")))
-        (erc-zr-reply-mode -1)
-        (zr-erc-reply--reset)))
-    (should (equal (erc-user-input) "draft still here"))
+    (unwind-protect
+        (progn
+          (erc-zr-reply-mode 1)
+          (setq zr-erc-reply--caps (list "message-tags"))
+          (should-not erc-zr-multiline-mode)
+          (call-interactively (key-binding (kbd "M-RET"))))
+      (erc-zr-reply-mode -1)
+      (zr-erc-reply--reset))
+    (should (string-empty-p (erc-user-input)))
     (should (equal (caar erc-server-flood-queue)
-                   "@+reply=original PRIVMSG #test :reply from history\r\n"))
+                   "@+reply=original PRIVMSG #test :/join #literal-reply\r\n"))
     (should-not (buffer-live-p zr-erc-multiline--compose-buffer))
     (should-not (memq #'zr-erc-reply--reply-at-point
                       (default-value 'zr-erc-context-action-functions)))))
+
+(ert-deftest zr-erc-reply-compose-then-send-multiline ()
+  (dolist (echo '(nil t))
+    (zr-erc-multiline-test--with-server
+      (setq erc-channel-users (make-hash-table :test #'equal))
+      (erc-zr-multiline-mode 1)
+      (unwind-protect
+          (progn
+            (erc-zr-reply-mode 1)
+            (setq zr-erc-reply--caps (append '("message-tags") (and echo '("echo-message"))))
+            (when echo (push "echo-message" zr-erc-multiline--caps))
+            (erc-display-message nil nil (current-buffer)
+                                 (propertize "previous message" 'zr-erc-reply-msgid "original"
+                                             'zr-erc-reply-summary "Alice: previous message"))
+            (goto-char (point-max)) (insert "draft")
+            (let ((source (current-buffer)) editor
+                  (text "/join #literal\n\n你好\nlast\n") completed)
+              (save-window-excursion
+                (save-current-buffer
+                  (call-interactively (key-binding (kbd "M-RET")))
+                  (setq editor (buffer-local-value 'zr-erc-multiline--compose-buffer source)))
+                (with-current-buffer editor
+                  (erase-buffer) (insert text)
+                  (call-interactively (key-binding (kbd "C-c C-s")))))
+              (should-not (buffer-live-p editor))
+              (should (equal (erc-user-input) text))
+              (should-not erc-server-flood-queue)
+              (goto-char (point-min)) (search-forward "previous message") (backward-char)
+              (let ((original-point (point))
+                    (erc-send-completed-hook (list (lambda (body) (setq completed body)))))
+                (call-interactively (key-binding (kbd "M-RET")))
+                (should (= (point) original-point)))
+              (should (equal completed text))
+              (should (string-empty-p (erc-user-input)))
+              (should (= 1 (length erc-server-flood-queue)))
+              (should (string-prefix-p "@+reply=original BATCH +" (caar erc-server-flood-queue)))
+              (should (string-match-p "PRIVMSG #test :/join #literal\r\n"
+                                      (caar erc-server-flood-queue)))
+              (should (string-match-p "PRIVMSG #test :\r\nBATCH -"
+                                      (caar erc-server-flood-queue)))
+              (should (= (how-many "^<me> /join #literal" (point-min) erc-insert-marker)
+                         (if echo 0 1)))))
+        (erc-zr-reply-mode -1)
+        (zr-erc-reply--reset)
+        (erc-zr-multiline-mode -1)))))
+
+(ert-deftest zr-erc-reply-invalid-input-retains-draft ()
+  (zr-erc-multiline-test--with-server
+    (let ((erc-zr-reply-mode t))
+      (setq zr-erc-reply--caps '("message-tags"))
+      (erc-display-message nil nil (current-buffer)
+                           (propertize "previous message" 'zr-erc-reply-msgid "original"))
+      (goto-char (point-max)) (insert " \n\t")
+      (goto-char (point-min)) (search-forward "previous message") (backward-char)
+      (should-error (zr-erc-reply) :type 'user-error)
+      (should (equal (erc-user-input) " \n\t"))
+      (save-excursion
+        (goto-char erc-input-marker)
+        (delete-region (point) (point-max))
+        (insert "keep this draft"))
+      (setq zr-erc-reply--caps nil)
+      (should-error (zr-erc-reply) :type 'user-error)
+      (setq zr-erc-reply--caps '("message-tags"))
+      (let ((inhibit-read-only t))
+        (remove-text-properties (point-min) erc-insert-marker '(zr-erc-reply-msgid nil)))
+      (should-error (zr-erc-reply) :type 'user-error)
+      (should (equal (erc-user-input) "keep this draft"))
+      (should-not erc-server-flood-queue))))
+
+(ert-deftest zr-erc-reply-send-error-or-quit-restores-draft ()
+  (dolist (failure '(error quit))
+    (zr-erc-multiline-test--with-server
+      (let ((erc-zr-reply-mode t)
+            (text (propertize "/literal reply" 'zr-erc-mention '(:label "Alias")))
+            (erc-pre-send-functions
+             (list (lambda (_state) (signal failure '("Send interrupted"))))))
+        (setq zr-erc-reply--caps '("message-tags"))
+        (erc-display-message nil nil (current-buffer)
+                             (propertize "previous message" 'zr-erc-reply-msgid "original"))
+        (goto-char (point-max)) (insert text)
+        (goto-char (point-min)) (search-forward "previous message") (backward-char)
+        (save-restriction
+          (narrow-to-region (point-min) erc-insert-marker)
+          (let ((original-point (point))
+                (original-end (point-max)))
+            (should (eq (condition-case err (zr-erc-reply) ((error quit) (car err))) failure))
+            (should (= (point) original-point))
+            (should (= (point-max) original-end))))
+        (should (equal-including-properties
+                 (buffer-substring erc-input-marker (point-max)) text))
+        (should-not erc-server-flood-queue)))))
+
+(ert-deftest zr-erc-reply-over-limit-retains-draft-for-retry ()
+  (zr-erc-multiline-test--with-server
+    (let ((erc-zr-reply-mode t))
+      (setq zr-erc-reply--caps '("message-tags")
+            erc-channel-users (make-hash-table :test #'equal))
+      (erc-zr-multiline-mode 1)
+      (unwind-protect
+          (progn
+            (erc-display-message nil nil (current-buffer)
+                                 (propertize "previous message" 'zr-erc-reply-msgid "original"))
+            (goto-char (point-max)) (insert "one\ntwo")
+            (goto-char (point-min)) (search-forward "previous message") (backward-char)
+            (setq zr-erc-multiline--offered '(("draft/multiline" . "max-bytes=5,max-lines=2")))
+            (should-error (zr-erc-reply) :type 'user-error)
+            (should (equal (erc-user-input) "one\ntwo"))
+            (should-not erc-server-flood-queue)
+            (setq zr-erc-multiline--offered '(("draft/multiline" . "max-bytes=100,max-lines=2")))
+            (zr-erc-reply)
+            (should (string-empty-p (erc-user-input)))
+            (should (= 1 (length erc-server-flood-queue)))
+            (should (string-prefix-p "@+reply=original BATCH +" (caar erc-server-flood-queue))))
+        (erc-zr-multiline-mode -1)))))
+
+(ert-deftest zr-erc-reply-completion-error-keeps-sent-input-cleared ()
+  (zr-erc-multiline-test--with-server
+    (setq erc-channel-users (make-hash-table :test #'equal))
+    (unwind-protect
+        (progn
+          (erc-zr-reply-mode 1)
+          (setq zr-erc-reply--caps '("message-tags"))
+          (erc-display-message nil nil (current-buffer)
+                               (propertize "previous message" 'zr-erc-reply-msgid "original"))
+          (goto-char (point-max)) (insert "already sent")
+          (goto-char (point-min)) (search-forward "previous message") (backward-char)
+          (let ((erc-send-completed-hook (list (lambda (_text) (error "Completion failed")))))
+            (should-error (zr-erc-reply) :type 'error))
+          (should (string-empty-p (erc-user-input)))
+          (should (equal (mapcar #'car erc-server-flood-queue)
+                         '("@+reply=original PRIVMSG #test :already sent\r\n"))))
+      (erc-zr-reply-mode -1)
+      (zr-erc-reply--reset))))
 
 (ert-deftest zr-erc-context-action-custom-handler-and-prompt-boundaries ()
   (zr-erc-multiline-test--with-server
@@ -595,7 +724,8 @@
             (with-current-buffer b
               (goto-char (zr-erc-multiline-test--position b "multiline-original"))
               (setq parent (get-text-property (point) 'zr-erc-reply-msgid))
-              (zr-erc-reply text))
+              (save-excursion (goto-char (point-max)) (insert text))
+              (zr-erc-reply))
             (zr-erc-multiline-test--wait
              (lambda () (and (zr-erc-multiline-test--position a "multiline-end")
                              (zr-erc-multiline-test--position b "multiline-end"))))

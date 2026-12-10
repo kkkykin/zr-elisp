@@ -10,8 +10,10 @@
 ;; (erc-update-modules)
 ;;
 ;; Or use M-x erc-zr-reply-mode, including on existing connections.
-;; Put point on a message and use M-x zr-erc-reply to enter a reply in
-;; the minibuffer.  Input is literal text, including a leading slash.
+;; Write a reply in ERC's input area, then put point on the original
+;; message and use M-x zr-erc-reply or M-RET to send it.  Input is literal
+;; text, including a leading slash.  With zr-multiline, M-RET in the input
+;; area opens its editor; C-c C-s returns the draft before choosing a reply.
 ;; Reply annotations are buttons: RET or mouse-2 visits the original
 ;; message.  M-x zr-erc-reply-jump also works anywhere in a reply.
 ;; The sender and a short excerpt are visible without following the button:
@@ -311,25 +313,39 @@ stay uniform so ERC's native refiller still visits the whole message."
     (funcall original)))
 
 ;;;###autoload
-(defun zr-erc-reply (text)
-  "Reply with literal TEXT to the message at point.
-Interactively, read TEXT in the minibuffer.  Each line (including lines
-split by ERC's length limit) references the same original message."
-  (interactive
-   (progn
-     (zr-erc-reply--check)
-     (list (read-string (format "Reply to %s: "
-                                (get-text-property (point)
-                                                   'zr-erc-reply-summary))))))
+(defun zr-erc-reply ()
+  "Send ERC's input draft as a reply to the message at point.
+Write the reply first, then move point to its original message and invoke
+this command.  The body is literal text, including a leading slash.
+Each line references the same original message.  With zr-multiline, keep
+multiline replies in one batch.  Retain the draft if sending fails or quits."
+  (interactive)
   (zr-erc-reply--check)
-  (when (string-blank-p text) (user-error "Reply is empty"))
-  (let ((zr-erc-reply--outgoing
-         (cons (erc-default-target)
-               (get-text-property (point) 'zr-erc-reply-msgid)))
-        ;; A reply body is text, never an ERC slash command.
-        (erc-command-regexp "\\`\\b\\B")
-        (inhibit-read-only t))
-    (erc-send-input text t)))
+  (save-restriction
+    (widen)
+    (let* ((text (buffer-substring erc-input-marker (erc-end-of-input-line)))
+           completed
+           (zr-erc-reply--outgoing
+            (cons (erc-default-target)
+                  (get-text-property (point) 'zr-erc-reply-msgid)))
+           ;; A reply body is text, never an ERC slash command.
+           (erc-command-regexp "\\`\\b\\B")
+           (erc-accidental-paste-threshold-seconds nil)
+           (erc-send-completed-hook
+            (cons (lambda (_text) (setq completed t)) erc-send-completed-hook)))
+      (when (string-blank-p text) (user-error "Reply is empty"))
+      (save-excursion
+        (goto-char (point-max))
+        (condition-case err
+            (erc-send-current-line)
+          ((error quit)
+           ;; A completion hook can fail after the message was sent.
+           (unless completed
+             (let ((inhibit-read-only t))
+               (delete-region erc-input-marker (erc-end-of-input-line))
+               (goto-char erc-input-marker)
+               (insert text)))
+           (signal (car err) (cdr err))))))))
 
 (defun zr-erc-reply--reply-at-point ()
   "Handle message history as a reply action when the reply module is enabled."

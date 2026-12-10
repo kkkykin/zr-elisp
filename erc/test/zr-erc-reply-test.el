@@ -269,6 +269,13 @@
   (let ((erc-accidental-paste-threshold-seconds nil))
     (erc-send-current-line)))
 
+(defun zr-erc-reply-test--reply (text)
+  "Write TEXT into ERC's input area, then reply to the message at point."
+  (save-excursion
+    (goto-char (point-max))
+    (insert text))
+  (zr-erc-reply))
+
 (ert-deftest zr-erc-reply-live-ergo ()
   (skip-unless (getenv "ZR_ERC_REPLY_TEST_PORT"))
   (let ((erc-modules '(networks button fill stamp))
@@ -316,7 +323,7 @@
                             (goto-char (zr-erc-reply-test--position b "明天几点开会？"))
                             (get-text-property (point) 'zr-erc-reply-msgid))))
             (should original)
-            (with-current-buffer b (zr-erc-reply "十点开会"))
+            (with-current-buffer b (zr-erc-reply-test--reply "十点开会"))
             (zr-erc-reply-test--wait
              (lambda () (and (zr-erc-reply-test--position a "十点开会")
                              (zr-erc-reply-test--position b "十点开会"))))
@@ -332,7 +339,7 @@
           ;; Own echoed messages are replyable, and displayed only once.
           (with-current-buffer a
             (goto-char (zr-erc-reply-test--position a "明天几点开会？"))
-            (zr-erc-reply "/literal reply, not a command"))
+            (zr-erc-reply-test--reply "/literal reply, not a command"))
           (zr-erc-reply-test--wait
            (lambda () (zr-erc-reply-test--position b "/literal reply, not a command")))
           (dolist (buffer (list a b))
@@ -383,7 +390,7 @@
             (with-current-buffer b
               (goto-char (zr-erc-reply-test--position b "明天几点开会？"))
               (setq original (get-text-property (point) 'zr-erc-reply-msgid))
-              (zr-erc-reply body))
+              (zr-erc-reply-test--reply body))
             (zr-erc-reply-test--wait
              (lambda () (zr-erc-reply-test--position a "last-fragment-test")))
             (with-current-buffer a
@@ -401,7 +408,7 @@
                              (zr-erc-reply-test--position qb "private-original-test"))))
             (with-current-buffer qb
               (goto-char (zr-erc-reply-test--position qb "private-original-test"))
-              (zr-erc-reply "private-reply-test"))
+              (zr-erc-reply-test--reply "private-reply-test"))
             (zr-erc-reply-test--wait
              (lambda () (and (zr-erc-reply-test--position qa "private-reply-test")
                              (zr-erc-reply-test--position qb "private-reply-test"))))
@@ -414,7 +421,7 @@
                             (zr-erc-reply--cap-p "echo-message")))))
           (with-current-buffer b
             (goto-char (zr-erc-reply-test--position b "明天几点开会？"))
-            (zr-erc-reply "no-echo-reply-test")
+            (zr-erc-reply-test--reply "no-echo-reply-test")
             (should (= 1 (how-many "no-echo-reply-test" (point-min) (point-max))))
             (goto-char (zr-erc-reply-test--position b "no-echo-reply-test"))
             (should (get-text-property (point) 'zr-erc-reply-parent))
