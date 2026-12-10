@@ -124,6 +124,57 @@ then press `RET` to send the whole message. To enable in all new ERC buffers,
 require the file and add `zr-multiline` to `erc-modules` before connecting.
 Existing buffers can use `M-x erc-zr-multiline-mode` without reconnecting.
 
+The common module binds `M-RET` in `erc-mode-map` to `zr-erc-context-action`.
+It only runs `zr-erc-context-action-functions`; each enabled module registers
+its own handler. Multiline opens a draft editor in the input area; reply calls
+`zr-erc-reply` in message history. Both modules remove their handlers when
+disabled. A reply-only session can therefore use `M-RET` in history without
+enabling multiline. No handler recognizes the prompt itself.
+Functions are called without arguments; returning non-nil handles the location
+and stops dispatch. Custom handlers added at the default depth run before the
+module handlers. The hook supports buffer-local values. To choose a different
+key, customize the ERC map after loading common, for example:
+
+```elisp
+(with-eval-after-load 'zr-erc-common
+  (keymap-unset erc-mode-map "M-RET")
+  (keymap-set erc-mode-map "C-c C-r" #'zr-erc-context-action))
+```
+
+In the compose buffer, `C-c C-s` writes the edited draft back to the original
+ERC input area; press `RET` there to send it.
+`M-x zr-erc-multiline-compose-cancel` cancels editing and retains
+the original input. Repeating `M-RET` in the conversation reopens its existing editor.
+If the connection, target or original input changes independently, finishing
+leaves the editor open so the draft can be recovered.
+
+The default compose method uses `org-mode`. Select the Markdown method with:
+
+```elisp
+(setq zr-erc-multiline-compose-method #'zr-erc-multiline-compose-markdown)
+```
+
+This option also supports `setq-local` in an ERC conversation. The Markdown
+method uses `markdown-ts-mode` and requires the `markdown` and `markdown-inline`
+tree-sitter grammars. In Emacs versions providing the command, run
+`M-x markdown-ts-mode-install-parsers` to install them. An unavailable mode or
+grammar leaves the original draft untouched. In an existing editor,
+`M-x zr-erc-multiline-compose-markdown` and
+`M-x zr-erc-multiline-compose-org` switch methods while retaining the draft's
+association. Org and Markdown source are returned unchanged; neither is exported.
+
+Compose buffers add completion providers to `completion-at-point-functions`.
+Use `complete-symbol` (`C-M-i`) to complete from the original conversation's
+members, channels, history and `zr-erc-completion-rules`, including insertion
+templates and mention labels. The compose keymap only binds `C-c C-s`;
+other keys retain their major-mode bindings, including Org's `TAB` cycling.
+Clipboard uploads (`yank-media`) and `zr-erc-upload-file` also work, using the
+conversation's upload settings. Completed links are inserted at the position
+where uploading started, even when the cursor or selected buffer has moved.
+`zr-erc-upload-auto-send` is ignored in compose buffers so links remain in the
+draft. Wait for pending uploads or use `zr-erc-upload-cancel` before finishing
+or switching methods; cancelling or closing the editor cancels its uploads.
+
 The module negotiates IRCv3 `batch` and `draft/multiline`, matching Ergo's
 implementation. Sending is enabled per buffer; receiving is necessarily shared
 by every buffer on the same connection. Other connections keep their own

@@ -6,6 +6,10 @@
 (require 'zr-erc-multiline)
 (require 'zr-erc-reply)
 (require 'erc-fill)
+(require 'zr-erc-upload)
+(require 'zr-erc-completion)
+(require 'treesit)
+(require 'org)
 
 (defmacro zr-erc-multiline-test--with-server (&rest body)
   (declare (indent 0))
@@ -266,6 +270,273 @@
         (zr-erc-multiline--reset)
         (should-not zr-erc-multiline--caps)))))
 
+(ert-deftest zr-erc-multiline-compose-local-keymap-return-and-reuse ()
+  (zr-erc-multiline-test--with-server
+    (let ((source (current-buffer)) editor)
+      (should (eq (lookup-key erc-mode-map (kbd "M-RET")) #'zr-erc-context-action))
+      (should-error (zr-erc-context-action) :type 'user-error)
+      (erc-zr-multiline-mode 1)
+      (should (eq (key-binding (kbd "M-RET")) #'zr-erc-context-action))
+      (goto-char (point-max))
+      (insert "draft\n  tail\n")
+      (backward-char 3)
+      (save-window-excursion
+        (save-current-buffer
+          (call-interactively (key-binding (kbd "M-RET")))
+          (setq editor (buffer-local-value 'zr-erc-multiline--compose-buffer source)))
+        (with-current-buffer editor
+          (should (eq major-mode 'org-mode))
+          (should (eq zr-erc-input-source source))
+          (should (eq (key-binding (kbd "C-c C-s")) #'zr-erc-multiline-compose-finish))
+          (dolist (key '("TAB" "M-RET" "C-M-i" "C-c C-c" "C-c C-k" "C-x C-s"))
+            (let ((expected (let ((zr-erc-multiline-compose-mode nil))
+                              (key-binding (kbd key)))))
+              (should (eq (key-binding (kbd key)) expected))))
+          (should (equal (buffer-string) "draft\n  tail\n"))
+          (should (= (point) (- (point-max) 3)))
+          (goto-char (point-max))
+          (insert (propertize "@{abc}" 'zr-erc-mention '(:text "{abc}" :label "Alias"))))
+        (save-current-buffer (should (eq (zr-erc-multiline-edit) editor)))
+        (should (equal (erc-user-input) "draft\n  tail\n"))
+        (with-current-buffer editor
+          (call-interactively (key-binding (kbd "C-c C-s")))))
+      (should-not (buffer-live-p editor))
+      (should-not zr-erc-multiline--compose-buffer)
+      (should (equal (erc-user-input) "draft\n  tail\n@{abc}"))
+      (should (equal (get-text-property (1- (point-max)) 'zr-erc-mention)
+                     '(:text "{abc}" :label "Alias")))
+      (should-not erc-server-flood-queue)
+      (erc-zr-multiline-mode -1)
+      (should (eq (key-binding (kbd "M-RET")) #'zr-erc-context-action))
+      (should-error (zr-erc-context-action) :type 'user-error))))
+
+(ert-deftest zr-erc-context-action-history-replies-and-retains-draft ()
+  (zr-erc-multiline-test--with-server
+    (setq erc-channel-users (make-hash-table :test #'equal))
+    (erc-display-message nil nil (current-buffer)
+                         (propertize "previous message" 'zr-erc-reply-msgid "original"
+                                     'zr-erc-reply-summary "Alice: previous message"))
+    (goto-char (point-max)) (insert "draft still here")
+    (goto-char (point-min))
+    (search-forward "previous message") (backward-char 1)
+    (let (prompt)
+      (unwind-protect
+          (progn
+            (erc-zr-reply-mode 1)
+            (setq zr-erc-reply--caps (list "message-tags"))
+            (should-not erc-zr-multiline-mode)
+            (cl-letf (((symbol-function 'read-string)
+                       (lambda (text &rest _) (setq prompt text) "reply from history")))
+              (call-interactively (key-binding (kbd "M-RET"))))
+            (should (equal prompt "Reply to Alice: previous message: ")))
+        (erc-zr-reply-mode -1)
+        (zr-erc-reply--reset)))
+    (should (equal (erc-user-input) "draft still here"))
+    (should (equal (caar erc-server-flood-queue)
+                   "@+reply=original PRIVMSG #test :reply from history\r\n"))
+    (should-not (buffer-live-p zr-erc-multiline--compose-buffer))
+    (should-not (memq #'zr-erc-reply--reply-at-point
+                      (default-value 'zr-erc-context-action-functions)))))
+
+(ert-deftest zr-erc-context-action-custom-handler-and-prompt-boundaries ()
+  (zr-erc-multiline-test--with-server
+    (erc-zr-multiline-mode 1)
+    (goto-char erc-insert-marker)
+    (should-error (zr-erc-context-action) :type 'user-error)
+    (goto-char erc-input-marker)
+    (let* ((current-prefix-arg '(4)) seen skipped
+           (handler (lambda () (setq seen current-prefix-arg) t))
+           (later (lambda () (setq skipped t))))
+      (unwind-protect
+          (progn
+            (add-hook 'zr-erc-context-action-functions later 10 t)
+            (add-hook 'zr-erc-context-action-functions handler nil t)
+            (zr-erc-context-action)
+            (should (equal seen '(4)))
+            (should-not skipped))
+        (remove-hook 'zr-erc-context-action-functions handler t)
+        (remove-hook 'zr-erc-context-action-functions later t)))
+    (should-not erc-server-flood-queue)
+    (should-not (buffer-live-p zr-erc-multiline--compose-buffer))
+    (erc-zr-multiline-mode -1))
+  (with-temp-buffer
+    (should-error (zr-erc-context-action) :type 'user-error)))
+
+(ert-deftest zr-erc-multiline-compose-finish-detects-conflicts ()
+  (zr-erc-multiline-test--with-server
+    (let ((source (current-buffer)) editor)
+      (erc-zr-multiline-mode 1)
+      (goto-char (point-max)) (insert "original")
+      (save-window-excursion
+        (save-current-buffer (setq editor (zr-erc-multiline-edit)))
+        (insert " changed elsewhere")
+        (with-current-buffer editor
+          (insert "edited ")
+          (should-error (zr-erc-multiline-compose-finish) :type 'user-error))
+        (should (buffer-live-p editor))
+        (should (equal (erc-user-input) "original changed elsewhere"))
+        (setq erc-default-recipients '("#other"))
+        (with-current-buffer editor
+          (should-error (zr-erc-multiline-compose-finish) :type 'user-error)
+          (zr-erc-multiline-compose-cancel)))
+      (should (equal (erc-user-input) "original changed elsewhere"))
+      (should-not (buffer-live-p editor))
+      (should-not erc-server-flood-queue)
+      (with-current-buffer source (erc-zr-multiline-mode -1)))))
+
+(ert-deftest zr-erc-multiline-compose-uses-source-completion-rules-and-members ()
+  (zr-erc-multiline-test--with-server
+    (erc-zr-multiline-mode 1)
+    (setq-local zr-erc-completion-rules
+                '((:source sender :regexp "\\`\\(.+\\)-\\([0-9A-Z]+\\)/qqofficial\\'"
+                   :groups (1 2) :insert "{\\2}" :label "\\1")))
+    (erc-display-message
+     nil nil (current-buffer)
+     (propertize "<relay> previous message"
+                 'zr-erc-completion-context '(:sender "Alias-ABC123/qqofficial")))
+    (setq erc-channel-users (make-hash-table :test #'equal))
+    (puthash "alice" (cons (make-erc-server-user :nickname "Alice")
+                           (make-erc-channel-user)) erc-channel-users)
+    (goto-char (point-max)) (insert "@Ali")
+    (let (editor)
+      (save-window-excursion
+        (save-current-buffer (setq editor (zr-erc-multiline-edit)))
+        (with-current-buffer editor
+          (goto-char (point-max))
+          (call-interactively (key-binding (kbd "C-M-i")))
+          (should (equal (buffer-string) "@{ABC123}"))
+          (should (equal (get-text-property 2 'zr-erc-mention)
+                         '(:text "{ABC123}" :label "Alias")))
+          (erase-buffer) (insert "hello Ali")
+          (call-interactively (key-binding (kbd "C-M-i")))
+          (should (equal (buffer-string) "hello Alice"))
+          (zr-erc-multiline-compose-finish)))
+      (should (equal (erc-user-input) "hello Alice")))
+    (erc-zr-multiline-mode -1)))
+
+(ert-deftest zr-erc-multiline-compose-async-upload-inserts-at-captured-point ()
+  (let ((file (make-temp-file "erc-compose-upload-")))
+    (unwind-protect
+        (zr-erc-multiline-test--with-server
+          (let ((source (current-buffer)) callback backend-buffer editor job)
+            (erc-zr-multiline-mode 1)
+            (setq-local zr-erc-upload-auto-send t
+                        zr-erc-upload-link-format "[%f](%u)"
+                        zr-erc-upload-backend-rules '((".*" custom))
+                        zr-erc-upload-backends
+                        `((custom . ,(lambda (_file done)
+                                       (setq callback done backend-buffer (current-buffer))
+                                       #'ignore))))
+            (goto-char (point-max)) (insert "original")
+            (save-window-excursion
+              (save-current-buffer (setq editor (zr-erc-multiline-edit)))
+              (with-current-buffer editor
+                (should zr-erc-upload--yank-state)
+                (erase-buffer) (insert "before after")
+                (goto-char 8)
+                (setq job (zr-erc-upload-file file))
+                (should (eq (zr-erc-upload--job-conversation job) source))
+                (should-not (zr-erc-upload--job-auto-send job))
+                (should-error (zr-erc-multiline-compose-finish) :type 'user-error)
+                (should-error (zr-erc-multiline-compose-org) :type 'user-error)
+                (goto-char (point-max)) (insert " tail"))
+              (should (eq backend-buffer source))
+              (with-temp-buffer (funcall callback "https://example.test/file" nil))
+              (with-current-buffer editor
+                (should (equal (buffer-string)
+                               (format "before [%s](https://example.test/file) after tail"
+                                       (file-name-nondirectory file))))
+                (should-not zr-erc-upload--jobs)
+                (should-not (marker-buffer (zr-erc-upload--job-position job)))
+                (zr-erc-multiline-compose-cancel)))
+            (should (equal (erc-user-input) "original"))
+            (should-not erc-server-flood-queue)
+            (erc-zr-multiline-mode -1)))
+      (delete-file file))))
+
+(ert-deftest zr-erc-multiline-compose-cancel-stops-upload-and-late-callback ()
+  (let ((file (make-temp-file "erc-compose-cancel-")))
+    (unwind-protect
+        (zr-erc-multiline-test--with-server
+          (let (callback editor job cancelled)
+            (erc-zr-multiline-mode 1)
+            (setq-local zr-erc-upload-backend-rules '((".*" custom))
+                        zr-erc-upload-backends
+                        `((custom . ,(lambda (_file done)
+                                       (setq callback done)
+                                       (lambda () (setq cancelled t))))))
+            (goto-char (point-max)) (insert "original")
+            (save-window-excursion
+              (save-current-buffer (setq editor (zr-erc-multiline-edit)))
+              (with-current-buffer editor
+                (setq job (zr-erc-upload-file file))
+                (zr-erc-multiline-compose-cancel)))
+            (should cancelled)
+            (should (zr-erc-upload--job-done job))
+            (funcall callback "https://example.test/late" nil)
+            (should (equal (erc-user-input) "original"))
+            (should-not erc-server-flood-queue)
+            (erc-zr-multiline-mode -1)))
+      (delete-file file))))
+
+(ert-deftest zr-erc-multiline-compose-markdown-missing-grammar-keeps-draft ()
+  (zr-erc-multiline-test--with-server
+    (erc-zr-multiline-mode 1)
+    (goto-char (point-max)) (insert "**original**")
+    (setq-local zr-erc-multiline-compose-method #'zr-erc-multiline-compose-markdown)
+    (skip-unless (require 'markdown-ts-mode nil t))
+    (cl-letf (((symbol-function 'treesit-ready-p) (lambda (&rest _) nil)))
+      (should-error (zr-erc-multiline-edit) :type 'user-error))
+    (should (equal (erc-user-input) "**original**"))
+    (should-not (buffer-live-p zr-erc-multiline--compose-buffer))
+    (erc-zr-multiline-mode -1)))
+
+(ert-deftest zr-erc-multiline-compose-markdown-preserves-upload-and-completion ()
+  (let ((treesit-extra-load-path
+         (append (when-let* ((directory (getenv "ZR_ERC_COMPOSE_TEST_GRAMMAR_DIRECTORY")))
+                   (list directory)) treesit-extra-load-path))
+        (file (make-temp-file "erc-compose-markdown-")))
+    (unwind-protect
+        (progn
+          (skip-unless (require 'markdown-ts-mode nil t))
+          (skip-unless (treesit-ready-p '(markdown markdown-inline) t))
+          (zr-erc-multiline-test--with-server
+            (let ((source (current-buffer)) editor)
+              (erc-zr-multiline-mode 1)
+              (setq-local zr-erc-completion-rules '((:source sender))
+                          zr-erc-multiline-compose-method #'zr-erc-multiline-compose-markdown
+                          zr-erc-upload-backend-rules '((".*" custom))
+                          zr-erc-upload-backends
+                          `((custom . ,(lambda (_file done)
+                                         (funcall done "https://example.test/file" nil)
+                                         #'ignore))))
+              (erc-display-message nil nil source
+                                   (propertize "<alice> previous"
+                                               'zr-erc-completion-context '(:sender "Alice")))
+              (goto-char (point-max)) (insert "# Title\n\n@Al")
+              (save-window-excursion
+                (save-current-buffer (setq editor (zr-erc-multiline-edit)))
+                (with-current-buffer editor
+                  (should (eq major-mode 'markdown-ts-mode))
+                  (zr-erc-multiline-compose-org)
+                  (should (eq major-mode 'org-mode))
+                  (zr-erc-multiline-compose-markdown)
+                  (should (eq major-mode 'markdown-ts-mode))
+                  (should (eq zr-erc-input-source source))
+                  (should zr-erc-multiline-compose-mode)
+                  (should zr-erc-upload--yank-state)
+                  (goto-char (point-max))
+                  (call-interactively (key-binding (kbd "C-M-i")))
+                  (should (equal (buffer-string) "# Title\n\n@Alice"))
+                  (insert "\n")
+                  (zr-erc-upload-file file)
+                  (should (string-suffix-p "\nhttps://example.test/file" (buffer-string)))
+                  (font-lock-ensure)
+                  (zr-erc-multiline-compose-finish)))
+              (should (equal (erc-user-input) "# Title\n\n@Alice\nhttps://example.test/file"))
+              (erc-zr-multiline-mode -1))))
+      (delete-file file))))
+
 (defun zr-erc-multiline-test--wait (predicate)
   (let ((deadline (+ (float-time) 10)))
     (while (and (not (funcall predicate)) (< (float-time) deadline))
@@ -347,6 +618,39 @@
             (should (= 1 (how-many "no-echo-start" (point-min) (point-max)))))
           (zr-erc-multiline-test--wait
            (lambda () (zr-erc-multiline-test--position a "no-echo-end")))
+          ;; Compose, complete and upload in an editor before sending via ERC.
+          (let ((file (make-temp-file "erc-live-compose-")) editor)
+            (unwind-protect
+                (progn
+                  (with-current-buffer b
+                    (setq-local zr-erc-multiline-compose-method
+                                (if (and (locate-library "markdown-ts-mode")
+                                         (treesit-ready-p '(markdown markdown-inline) t))
+                                    #'zr-erc-multiline-compose-markdown
+                                  #'zr-erc-multiline-compose-org)
+                                zr-erc-upload-auto-send t
+                                zr-erc-upload-backend-rules '((".*" custom))
+                                zr-erc-upload-backends
+                                `((custom . ,(lambda (_file done)
+                                               (funcall done "https://example.test/compose" nil)
+                                               #'ignore))))
+                    (goto-char (point-max)) (insert "compose-live-start\n\nml-al")
+                    (setq editor (zr-erc-multiline-edit)))
+                  (with-current-buffer editor
+                    (goto-char (point-max))
+                    (call-interactively (key-binding (kbd "C-M-i")))
+                    (should (string-suffix-p "\nml-alice" (buffer-string)))
+                    (insert "\n") (zr-erc-upload-file file)
+                    (goto-char (point-max)) (insert "\ncompose-live-end\n")
+                    (zr-erc-multiline-compose-finish))
+                  (with-current-buffer b (erc-send-current-line))
+                  (zr-erc-multiline-test--wait
+                   (lambda () (zr-erc-multiline-test--position a "compose-live-end")))
+                  (with-current-buffer a
+                    (should (= 1 (how-many "compose-live-start" (point-min) (point-max))))
+                    (should (zr-erc-multiline-test--position a "https://example.test/compose"))))
+              (when (buffer-live-p editor) (kill-buffer editor))
+              (delete-file file)))
           ;; Reply teardown must preserve multiline's local CAP observer.
           (erc-zr-reply-mode -1)
           (zr-erc-multiline-test--wait (lambda () (not zr-erc-reply--installed)))

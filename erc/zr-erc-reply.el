@@ -18,7 +18,8 @@
 ;;   <alice> When shall we meet?
 ;;   [↪ alice: When shall we meet?]
 ;;   <bob> At ten.
-;; No keys are installed in `erc-mode-map'.
+;; `zr-erc-common' binds M-RET to its shared context action.  This module
+;; registers the history reply handler while enabled.
 ;;
 ;; Implements https://ircv3.net/specs/client-tags/reply using +reply and
 ;; server-provided msgid tags; also accepts +draft/reply from bridges.
@@ -330,6 +331,15 @@ split by ERC's length limit) references the same original message."
         (inhibit-read-only t))
     (erc-send-input text t)))
 
+(defun zr-erc-reply--reply-at-point ()
+  "Handle message history as a reply action when the reply module is enabled."
+  (when (and erc-zr-reply-mode (derived-mode-p 'erc-mode)
+             (markerp erc-insert-marker)
+             (eq (marker-buffer erc-insert-marker) (current-buffer))
+             (< (point) erc-insert-marker))
+    (call-interactively #'zr-erc-reply)
+    t))
+
 (defun zr-erc-reply--check ()
   "Check that point and this connection allow replying."
   (unless (and erc-zr-reply-mode (derived-mode-p 'erc-mode))
@@ -409,11 +419,13 @@ in-flight echoes cannot create duplicate messages when disabling."
 ;;;###autoload (autoload 'erc-zr-reply-mode "zr-erc-reply" nil t)
 (define-erc-module zr-reply nil
   "Send IRCv3 replies and navigate their original messages."
-  ((zr-erc-reply--install)
+  ((add-hook 'zr-erc-context-action-functions #'zr-erc-reply--reply-at-point 90)
+   (zr-erc-reply--install)
    (dolist (buffer (zr-erc-reply--servers))
      (with-current-buffer buffer
        (when erc-server-connected (zr-erc-reply--negotiate)))))
-  ((dolist (buffer (zr-erc-reply--servers))
+  ((remove-hook 'zr-erc-context-action-functions #'zr-erc-reply--reply-at-point)
+   (dolist (buffer (zr-erc-reply--servers))
      (with-current-buffer buffer (zr-erc-reply--release)))
    (zr-erc-reply--maybe-uninstall)))
 

@@ -29,6 +29,20 @@
 (defcustom zr-erc-multiline-max-batches 16
   "Maximum concurrent incoming multiline batches on one connection."
   :type 'integer :group 'zr-erc-multiline)
+(defcustom zr-erc-multiline-compose-method #'zr-erc-multiline-compose-org
+  "Function that selects the major mode for editing a draft.
+Called without arguments in a new compose buffer.  The built-in methods
+use `org-mode' or `markdown-ts-mode'.  This option supports buffer-local
+values in an ERC conversation.  The editor returns source text to ERC
+without exporting or sending it."
+  :type '(choice (const :tag "Org" zr-erc-multiline-compose-org)
+                 (const :tag "Markdown" zr-erc-multiline-compose-markdown)
+                 function)
+  :group 'zr-erc-multiline)
+(defcustom zr-erc-multiline-compose-display-action
+  '(display-buffer-below-selected (window-height . 0.35) (inhibit-same-window . t))
+  "Display action used for a draft's compose buffer."
+  :type 'sexp :group 'zr-erc-multiline)
 
 (defvar erc-zr-multiline-mode)
 (defvar erc-server-CAP-functions nil)
@@ -44,6 +58,213 @@
 (defvar-local zr-erc-multiline--discovering nil)
 (defvar-local zr-erc-multiline--batches nil)
 (defvar-local zr-erc-multiline--saved-hooks nil)
+(defvar-local zr-erc-multiline--compose-buffer nil)
+(defvar-local zr-erc-multiline--compose-context nil)
+
+(cl-defstruct zr-erc-multiline--compose source process target input point)
+
+(defvar zr-erc-multiline-compose-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-s") #'zr-erc-multiline-compose-finish)
+    map)
+  "Keymap used alongside the compose buffer's major mode.")
+
+(define-minor-mode zr-erc-multiline-compose-mode
+  "Edit an ERC draft in a separate buffer.
+\<zr-erc-multiline-compose-mode-map>
+\[zr-erc-multiline-compose-finish] writes the draft back to ERC's input area.
+\[zr-erc-multiline-compose-cancel] closes the editor without changing that input."
+  :lighter " ERC-Draft"
+  :group 'zr-erc-multiline)
+
+(declare-function zr-erc-completion-at-point "zr-erc-completion")
+(declare-function zr-erc-upload--install "zr-erc-upload")
+(declare-function zr-erc-upload--uninstall "zr-erc-upload")
+(declare-function pcomplete-erc-nicks "erc-pcomplete" (&optional postfix ignore-self))
+(declare-function pcomplete-erc-channels "erc-pcomplete")
+(declare-function pcomplete-erc-commands "erc-pcomplete")
+(declare-function markdown-ts-mode "markdown-ts-mode")
+(declare-function treesit-ready-p "treesit" (language &optional quiet))
+(defvar zr-erc-upload--jobs)
+
+(defun zr-erc-multiline-compose-complete ()
+  "Complete ordinary nicknames and channels from the draft's conversation."
+  (when-let* ((source (zr-erc-input-conversation))
+              ((not (eq source (current-buffer)))))
+    (let* ((end (point))
+           (begin (save-excursion (skip-chars-backward "^ \t\n\r") (point)))
+           (begin (if (eq (char-after begin) ?@) (1+ begin) begin))
+           (word (buffer-substring-no-properties begin end))
+           (candidates (with-current-buffer source
+                         (append (pcomplete-erc-nicks)
+                                 (pcomplete-erc-channels)
+                                 (and (string-prefix-p "/" word)
+                                      (pcomplete-erc-commands))
+                                 (and (not (erc-channel-p (erc-default-target)))
+                                      (list (erc-default-target)))))))
+      (when (and (< begin end) candidates)
+        (list begin end (completion-table-case-fold candidates) :exclusive 'no)))))
+
+(defun zr-erc-multiline--compose-killed ()
+  "Release compose integration and the source buffer's reference to this editor."
+  (when-let* ((context zr-erc-multiline--compose-context)
+              (source (zr-erc-multiline--compose-source context))
+              ((buffer-live-p source)))
+    (let ((buffer (current-buffer)))
+      (with-current-buffer source
+        (when (eq zr-erc-multiline--compose-buffer buffer)
+          (setq zr-erc-multiline--compose-buffer nil)))))
+  (zr-erc-upload--uninstall))
+
+(defun zr-erc-multiline--compose-init (context)
+  "Initialize the current editor for CONTEXT after selecting its major mode."
+  (require 'zr-erc-completion)
+  (require 'zr-erc-upload)
+  (require 'erc-pcomplete)
+  (setq-local zr-erc-multiline--compose-context context
+              zr-erc-input-source (zr-erc-multiline--compose-source context)
+              header-line-format
+              (format "Edit %s — C-c C-s: return draft"
+                      (zr-erc-multiline--compose-target context)))
+  (zr-erc-multiline-compose-mode 1)
+  (add-hook 'completion-at-point-functions #'zr-erc-completion-at-point -90 t)
+  (add-hook 'completion-at-point-functions #'zr-erc-multiline-compose-complete -80 t)
+  (add-hook 'kill-buffer-hook #'zr-erc-multiline--compose-killed nil t)
+  (zr-erc-upload--install))
+
+(defun zr-erc-multiline--compose-set-mode (mode)
+  "Select major MODE in the current editor while preserving its association."
+  (unless zr-erc-multiline--compose-context
+    (user-error "Open an ERC draft with M-RET first"))
+  (when (bound-and-true-p zr-erc-upload--jobs)
+    (user-error "Wait for pending uploads or cancel them before changing method"))
+  (let ((context zr-erc-multiline--compose-context))
+    (zr-erc-upload--uninstall)
+    (unwind-protect (funcall mode)
+      (zr-erc-multiline--compose-init context))))
+
+;;;###autoload
+(defun zr-erc-multiline-compose-org ()
+  "Use `org-mode' to edit the current ERC draft.
+Org source is retained when returning the draft to ERC.  Completion
+and clipboard uploads remain available after changing the major mode."
+  (interactive)
+  (require 'org)
+  (zr-erc-multiline--compose-set-mode #'org-mode))
+
+;;;###autoload
+(defun zr-erc-multiline-compose-markdown ()
+  "Use `markdown-ts-mode' to edit the current ERC draft.
+Markdown source is retained when returning the draft to ERC.  Completion
+and clipboard uploads remain available after changing the major mode."
+  (interactive)
+  (unless zr-erc-multiline--compose-context
+    (user-error "Open an ERC draft with M-RET first"))
+  (unless (require 'markdown-ts-mode nil t)
+    (user-error "markdown-ts-mode is unavailable in this Emacs"))
+  (unless (treesit-ready-p '(markdown markdown-inline) t)
+    (user-error "Install Markdown grammars with M-x markdown-ts-mode-install-parsers"))
+  (zr-erc-multiline--compose-set-mode #'markdown-ts-mode))
+
+;;;###autoload
+(defun zr-erc-multiline-edit ()
+  "Edit the current ERC input draft using `zr-erc-multiline-compose-method'.
+Reopen the existing editor if this conversation already has one.  Finishing
+returns the draft to ERC for review and normal RET submission."
+  (interactive)
+  (unless (and (derived-mode-p 'erc-mode) erc-zr-multiline-mode
+               (erc-default-target) (markerp erc-input-marker)
+               (eq (marker-buffer erc-input-marker) (current-buffer)))
+    (user-error "Enable erc-zr-multiline-mode in an ERC conversation first"))
+  (let ((source (current-buffer))
+        (method zr-erc-multiline-compose-method)
+        (action zr-erc-multiline-compose-display-action))
+    (unless (buffer-live-p zr-erc-multiline--compose-buffer)
+      (let* ((input (save-restriction
+                      (widen) (buffer-substring erc-input-marker (point-max))))
+             (context (make-zr-erc-multiline--compose
+                       :source source :process erc-server-process :target (erc-default-target)
+                       :input input :point (max 0 (- (point) erc-input-marker))))
+             (buffer (generate-new-buffer (format "*ERC draft: %s*" (erc-default-target)))))
+        (condition-case err
+            (progn
+              (with-current-buffer buffer
+                ;; Helpers retain this value when their major mode resets locals.
+                (zr-erc-multiline--compose-init context)
+                (funcall method)
+                (zr-erc-multiline--compose-init context)
+                (insert input)
+                (goto-char (min (point-max) (1+ (zr-erc-multiline--compose-point context))))
+                (set-buffer-modified-p nil))
+              (setq zr-erc-multiline--compose-buffer buffer))
+          (error (kill-buffer buffer) (signal (car err) (cdr err))))))
+    (pop-to-buffer zr-erc-multiline--compose-buffer action)))
+
+(defun zr-erc-multiline--compose-at-point ()
+  "Handle the input area as a compose action when multiline is enabled."
+  (when (and (derived-mode-p 'erc-mode) erc-zr-multiline-mode
+             (markerp erc-input-marker)
+             (eq (marker-buffer erc-input-marker) (current-buffer))
+             (>= (point) erc-input-marker))
+    (call-interactively #'zr-erc-multiline-edit)
+    t))
+
+(defun zr-erc-multiline--compose-check ()
+  "Check the editor's association and return its original conversation."
+  (unless (and zr-erc-multiline-compose-mode zr-erc-multiline--compose-context)
+    (user-error "This buffer is not editing an ERC draft"))
+  (let* ((context zr-erc-multiline--compose-context)
+         (source (zr-erc-multiline--compose-source context)))
+    (unless (buffer-live-p source) (user-error "Original ERC conversation was closed"))
+    (with-current-buffer source
+      (unless (and (derived-mode-p 'erc-mode)
+                   (eq erc-server-process (zr-erc-multiline--compose-process context))
+                   (equal (erc-default-target) (zr-erc-multiline--compose-target context))
+                   (markerp erc-input-marker)
+                   (eq (marker-buffer erc-input-marker) source))
+        (user-error "Original ERC connection or target changed")))
+    source))
+
+(defun zr-erc-multiline--compose-close (source)
+  "Close the current editor and return to live SOURCE when available."
+  (let ((buffer (current-buffer)))
+    (quit-windows-on buffer)
+    (kill-buffer buffer)
+    (when (buffer-live-p source) (pop-to-buffer source))))
+
+;;;###autoload
+(defun zr-erc-multiline-compose-finish ()
+  "Write the edited draft back to its original ERC input area.
+Keep the editor open if the conversation changed or its input was edited
+independently.  Pending uploads must finish or be cancelled first."
+  (interactive)
+  (when (bound-and-true-p zr-erc-upload--jobs)
+    (user-error "Wait for pending uploads or cancel them before finishing"))
+  (let* ((source (zr-erc-multiline--compose-check))
+         (context zr-erc-multiline--compose-context)
+         (body (save-restriction (widen) (buffer-string)))
+         (offset (save-restriction (widen) (- (point) (point-min)))))
+    (with-current-buffer source
+      (save-restriction
+        (widen)
+        (unless (equal (erc-user-input)
+                       (substring-no-properties (zr-erc-multiline--compose-input context)))
+          (user-error "ERC input changed while this draft was being edited"))
+        (let ((inhibit-read-only t))
+          (delete-region erc-input-marker (point-max))
+          (goto-char (point-max))
+          (insert body)
+          (goto-char (min (point-max) (+ erc-input-marker offset))))))
+    (zr-erc-multiline--compose-close source)))
+
+;;;###autoload
+(defun zr-erc-multiline-compose-cancel ()
+  "Close the editor and cancel uploads, retaining the original ERC input."
+  (interactive)
+  (unless zr-erc-multiline--compose-context
+    (user-error "This buffer is not editing an ERC draft"))
+  (zr-erc-multiline--compose-close
+   (zr-erc-multiline--compose-source zr-erc-multiline--compose-context)))
 
 (cl-defstruct zr-erc-multiline--batch start process originals parts bytes timer)
 
@@ -430,6 +651,7 @@
 (defun zr-erc-multiline--enable ()
   "Install local input hooks and register after ERC initializes the session."
   (unless zr-erc-multiline--saved-hooks
+    (add-hook 'zr-erc-context-action-functions #'zr-erc-multiline--compose-at-point 90 t)
     (add-hook 'erc-after-connect #'zr-erc-multiline--restore -90)
     (dolist (entry '((erc--input-review-functions
                      (erc--split-lines . zr-erc-multiline--split-lines)
@@ -454,6 +676,7 @@
 
 (defun zr-erc-multiline--disable ()
   "Restore local input hooks and release the buffer's capability interest."
+  (remove-hook 'zr-erc-context-action-functions #'zr-erc-multiline--compose-at-point t)
   (remove-hook 'erc--setup-buffer-hook #'zr-erc-multiline--register t)
   (remove-hook 'erc--input-review-functions #'zr-erc-multiline--prepare t)
   (remove-hook 'erc-pre-send-functions #'zr-erc-multiline--send t)

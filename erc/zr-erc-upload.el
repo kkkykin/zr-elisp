@@ -88,7 +88,7 @@ when uploading starts.  The result must be a nonempty single line."
   :type 'sexp)
 
 (cl-defstruct zr-erc-upload--job
-  buffer target connection file temporary format auto-send backends errors
+  buffer conversation position target connection file temporary format auto-send backends errors
   expiry-hours http-options cancel done)
 
 (defvar-local zr-erc-upload--jobs nil)
@@ -284,9 +284,10 @@ Use an inline URL for supported images, or a signed GET link valid for
       (zr-erc-upload--tmp0-signed form ttl callback))))
 
 (defun zr-erc-upload--check ()
-  "Require a connected ERC conversation."
-  (unless (and (derived-mode-p 'erc-mode)
-               (erc-server-process-alive) (erc-default-target))
+  "Require input associated with a connected ERC conversation."
+  (unless (when-let* ((source (zr-erc-input-conversation)))
+            (with-current-buffer source
+              (and (erc-server-process-alive) (erc-default-target))))
     (user-error "Upload requires a connected ERC conversation")))
 
 (defun zr-erc-upload--check-file (file)
@@ -307,6 +308,8 @@ Use an inline URL for supported images, or a signed GET link valid for
     (setf (zr-erc-upload--job-done job) t)
     (unwind-protect
         (zr-erc-upload--cancel-request job)
+      (when (markerp (zr-erc-upload--job-position job))
+        (set-marker (zr-erc-upload--job-position job) nil))
       (when (zr-erc-upload--job-temporary job)
         (delete-file (zr-erc-upload--job-file job)))
       (when (buffer-live-p (zr-erc-upload--job-buffer job))
@@ -341,6 +344,9 @@ Use an inline URL for supported images, or a signed GET link valid for
     (error "Originating conversation was closed"))
   (with-current-buffer (zr-erc-upload--job-buffer job)
     (zr-erc-upload--check)
+    (unless (eq (zr-erc-input-conversation) (zr-erc-upload--job-conversation job))
+      (error "Originating conversation changed")))
+  (with-current-buffer (zr-erc-upload--job-conversation job)
     (unless (and (eq erc-server-process (zr-erc-upload--job-connection job))
                  (equal (erc-default-target) (zr-erc-upload--job-target job)))
       (error "Originating connection or target changed"))))
@@ -365,15 +371,20 @@ Use an inline URL for supported images, or a signed GET link valid for
                       (if (zr-erc-upload--job-auto-send job)
                           (unless (erc-send-input text)
                             (error "ERC did not send the upload link"))
-                        (unless (and (markerp erc-input-marker)
-                                     (eq (marker-buffer erc-input-marker)
-                                         (current-buffer)))
-                          (error "ERC input area is unavailable"))
-                        (goto-char (point-max))
-                        (when (and (> (point) erc-input-marker)
-                                   (not (memq (char-before) '(?\s ?\t ?\n ?\r))))
-                          (insert " "))
-                        (insert text)))))))
+                        (let* ((position (zr-erc-upload--job-position job))
+                               (start (if position (point-min) erc-input-marker)))
+                          (unless (and (markerp (or position start))
+                                       (eq (marker-buffer (or position start))
+                                           (current-buffer)))
+                            (error "ERC input area is unavailable"))
+                          (goto-char (or position (point-max)))
+                          (when (and (> (point) start)
+                                     (not (memq (char-before) '(?\s ?\t ?\n ?\r))))
+                            (insert " "))
+                          (insert text)
+                          (when (and position (char-after)
+                                     (not (memq (char-after) '(?\s ?\t ?\n ?\r))))
+                            (insert " ")))))))))
           (error (message "ERC upload failed: %s%s"
                           (error-message-string err)
                           (if (and (stringp url) (string-match-p "\\`https?://" url))
@@ -387,7 +398,7 @@ Use an inline URL for supported images, or a signed GET link valid for
         (progn
           (zr-erc-upload--check-origin job)
           (if-let* ((backend (pop (zr-erc-upload--job-backends job))))
-              (with-current-buffer (zr-erc-upload--job-buffer job)
+              (with-current-buffer (zr-erc-upload--job-conversation job)
                 (let ((zr-erc-upload-expiry-hours (zr-erc-upload--job-expiry-hours job))
                       (zr-erc-upload-http-options (zr-erc-upload--job-http-options job))
                       finished)
@@ -430,26 +441,37 @@ Select backends from `zr-erc-upload-backend-rules', or only BACKEND
 when it is non-nil.
 Insert the link in input unless `zr-erc-upload-auto-send' is non-nil.
 If TEMPORARY is non-nil, take ownership of FILE and delete it afterwards."
-  (let ((job (make-zr-erc-upload--job
-              :buffer (current-buffer) :target (erc-default-target)
-              :connection erc-server-process :file file :temporary temporary
-              :format zr-erc-upload-link-format :auto-send zr-erc-upload-auto-send
-              :expiry-hours zr-erc-upload-expiry-hours
-              :http-options (copy-tree zr-erc-upload-http-options))))
+  (let* ((source (zr-erc-input-conversation))
+         (job (make-zr-erc-upload--job
+               :buffer (current-buffer) :conversation source
+               :position (and source (not (eq source (current-buffer))) (copy-marker (point) t))
+               :target (and source (with-current-buffer source (erc-default-target)))
+               :connection (and source (buffer-local-value 'erc-server-process source))
+               :file file :temporary temporary
+               :format (if source (buffer-local-value 'zr-erc-upload-link-format source)
+                         zr-erc-upload-link-format)
+               :auto-send (and (eq source (current-buffer)) zr-erc-upload-auto-send)
+               :expiry-hours (if source (buffer-local-value 'zr-erc-upload-expiry-hours source)
+                               zr-erc-upload-expiry-hours)
+               :http-options (copy-tree
+                              (if source (buffer-local-value 'zr-erc-upload-http-options source)
+                                zr-erc-upload-http-options)))))
     (condition-case err
         (progn
           (zr-erc-upload--check)
           (zr-erc-upload--check-file file)
-          (unless (and (numberp zr-erc-upload-expiry-hours)
-                       (> zr-erc-upload-expiry-hours 0))
+          (unless (and (numberp (zr-erc-upload--job-expiry-hours job))
+                       (> (zr-erc-upload--job-expiry-hours job) 0))
             (user-error "Upload expiry must be a positive number of hours"))
-          (let ((order (if backend (list backend) (zr-erc-upload--order-for-file file))))
+          (let ((order (if backend (list backend)
+                         (with-current-buffer source (zr-erc-upload--order-for-file file))))
+                (backends (buffer-local-value 'zr-erc-upload-backends source)))
             (unless (and order (proper-list-p order) (cl-every #'symbolp order))
               (user-error "Upload backend order must be a nonempty list of names"))
             (setf (zr-erc-upload--job-backends job)
                   (mapcar
                    (lambda (name)
-                     (let ((function (alist-get name zr-erc-upload-backends)))
+                     (let ((function (alist-get name backends)))
                        (unless (functionp function)
                          (user-error "Unknown upload backend: %s" name))
                        (cons name function)))
@@ -471,7 +493,9 @@ With a prefix argument, choose BACKEND from `zr-erc-upload-backends'."
      (list (read-file-name "Upload file: " nil nil t)
            (when current-prefix-arg
              (intern (completing-read "Upload backend: "
-                                      zr-erc-upload-backends nil t))))))
+                                      (buffer-local-value 'zr-erc-upload-backends
+                                                          (zr-erc-input-conversation))
+                                      nil t))))))
   (zr-erc-upload--start (expand-file-name file) backend))
 
 ;;;###autoload
@@ -514,7 +538,7 @@ With a prefix argument, choose BACKEND from `zr-erc-upload-backends'."
 
 (defun zr-erc-upload--install ()
   "Register clipboard handlers in the current ERC buffer."
-  (when (and (derived-mode-p 'erc-mode) (not zr-erc-upload--yank-state))
+  (when (and (zr-erc-input-conversation) (not zr-erc-upload--yank-state))
     (setq zr-erc-upload--yank-state
           (mapcar (lambda (variable)
                     (list variable (local-variable-p variable) (symbol-value variable)))

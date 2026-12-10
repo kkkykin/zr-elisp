@@ -1,8 +1,8 @@
-;;; zr-erc-common.el --- Message metadata for ERC modules -*- lexical-binding: t; -*-
+;;; zr-erc-common.el --- Metadata and context actions for ERC -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "31.1"))
 ;;; Commentary:
-;; Shared, side-effect-free metadata and rule helpers.  Selectors match
+;; Shared metadata, context actions and rule helpers.  Selectors match
 ;; regular expressions against :sender, :body, :rendered, :target, :server,
 ;; :network, or :tags ((TAG . REGEXP) ...).  A nil tag regexp means presence.
 ;;; Code:
@@ -12,6 +12,43 @@
 (require 'erc-common)
 
 (defvar erc-message-parsed nil)
+
+(defcustom zr-erc-context-action-functions nil
+  "Context-sensitive actions to try at point in ERC.
+Each function is called without arguments in the current ERC buffer.
+Return non-nil after handling the location to skip subsequent functions.
+`current-prefix-arg' remains available.  Enabled modules register their
+own handlers: multiline handles input drafts, reply handles message history.
+Handlers added at the default depth run before the module handlers.
+This option supports buffer-local values."
+  :type 'hook :group 'erc)
+
+;;;###autoload
+(defun zr-erc-context-action ()
+  "Run an enabled context action at point in ERC.
+Try `zr-erc-context-action-functions', stopping on non-nil.  Signal a user
+error if no handler recognizes this location.  The default binding in
+`erc-mode-map' is M-RET; users may bind this command to another key."
+  (interactive)
+  (unless (derived-mode-p 'erc-mode)
+    (user-error "This command requires an ERC buffer"))
+  (or (run-hook-with-args-until-success 'zr-erc-context-action-functions)
+      (user-error "No enabled ERC action handles this location")))
+
+(keymap-set erc-mode-map "M-RET" #'zr-erc-context-action)
+
+(defvar-local zr-erc-input-source nil
+  "ERC conversation associated with an auxiliary input buffer.
+Nil in ordinary ERC buffers.  Auxiliary buffers edit their own text while
+using the conversation's connection, settings and message history.")
+
+(defun zr-erc-input-conversation ()
+  "Return this input buffer's live ERC conversation, or nil."
+  (let ((buffer (if (derived-mode-p 'erc-mode) (current-buffer)
+                  zr-erc-input-source)))
+    (when (and (buffer-live-p buffer)
+               (with-current-buffer buffer (derived-mode-p 'erc-mode)))
+      buffer)))
 
 (defcustom zr-erc-message-tag-send-remap nil
   "Alist mapping canonical message tag names to names used on the wire.

@@ -131,17 +131,23 @@ Only `zr-erc-completion-input-group' is replaced, so @ stays in the input."
 
 (defun zr-erc-completion-at-point ()
   "Complete a configured trigger from history, or defer to ordinary ERC completion."
-  (when (and zr-erc-completion-rules
-             (derived-mode-p 'erc-mode) (markerp erc-input-marker)
-             (>= (point) erc-input-marker))
-    (let ((input (buffer-substring-no-properties erc-input-marker (point)))
+  (when-let* ((source (zr-erc-input-conversation))
+              ((buffer-local-value 'zr-erc-completion-rules source))
+              (input-start (if (eq source (current-buffer))
+                               (and (markerp erc-input-marker)
+                                    (marker-position erc-input-marker))
+                             (point-min)))
+              ((>= (point) input-start)))
+    (let ((input (buffer-substring-no-properties input-start (point)))
+          (regexp (buffer-local-value 'zr-erc-completion-input-regexp source))
+          (group (buffer-local-value 'zr-erc-completion-input-group source))
           (case-fold-search nil))
-      (when (string-match zr-erc-completion-input-regexp input)
-        (when-let* ((start (match-beginning zr-erc-completion-input-group))
-                    (end (match-end zr-erc-completion-input-group)))
-          (let ((begin (copy-marker (+ erc-input-marker start)))
-                (candidates (zr-erc-completion--candidates)))
-            (list (marker-position begin) (+ erc-input-marker end)
+      (when (string-match regexp input)
+        (when-let* ((start (match-beginning group)) (end (match-end group)))
+          (let ((begin (copy-marker (+ input-start start)))
+                (candidates (with-current-buffer source
+                              (zr-erc-completion--candidates))))
+            (list (marker-position begin) (+ input-start end)
                   (completion-table-case-fold candidates) :exclusive t
                   :exit-function
                   (apply-partially #'zr-erc-completion--finish candidates begin))))))))
