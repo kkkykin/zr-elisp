@@ -5,6 +5,7 @@
 (require 'cl-lib)
 (require 'erc-fill)
 (require 'zr-erc-notifications)
+(require 'zr-erc-display)
 (require 'zr-notify)
 
 (defmacro zr-erc-notifications-test--with-module (&rest body)
@@ -161,6 +162,111 @@
           (zr-erc-notifications-test--insert "张三/onebot" "hello" "draft/relaymsg=bot")
           (should (= (length sent) 1)))))))
 
+(ert-deftest zr-erc-notifications-display-nick-and-body ()
+  "Sender, body and tag rules format mentions and queries before escaping."
+  (let ((nick "张三-123/onebot")
+        (body "[N<&] me: https://example.com/a https://example.com/b"))
+    (dolist (target (list "#c" nick))
+      (dolist (entry '(((:source sender :regexp "\\`\\(.+\\)-[0-9]+/onebot\\'"
+                         :replace-sender "\\1") "张三" "[N<&] ")
+                       ((:source body :regexp "\\`\\[\\([^]]+\\)\\] "
+                         :replace-sender "\\1" :replace-text "") "N&lt;&amp;" "")
+                       ((:source (:tag "+display-name")
+                         :replace-sender (lambda (context) (plist-get context :value)))
+                        "Tag Name" "[N<&] ")))
+        (let (sent)
+          (cl-letf (((symbol-function 'notifications-notify)
+                     (lambda (&rest options) (setq sent options) 7)))
+            (zr-erc-notifications-test--with-module
+              (zr-erc-notifications-test--with-conversation target
+                (setq-local zr-erc-display-rules
+                            (list (car entry)
+                                  '(:source (body rendered) :regexp "https?://[^[:space:]]+"
+                                    :replace-text "[链接]")
+                                  '(:source body :regexp "example" :replace-text "overlap")))
+                (erc-zr-display-mode 1)
+                (zr-erc-notifications-test--insert
+                 nick body "draft/relaymsg=bot;+draft/display-name=Tag\\sName")
+                (should (equal (plist-get sent :title)
+                               (if (equal target nick) (cadr entry)
+                                 (format "%s in %s" (cadr entry) (current-buffer)))))
+                (should (equal (plist-get sent :body)
+                               (concat (erc-compat--xml-escape-string (nth 2 entry) t)
+                                       "me: [链接] [链接]"
+                                       (unless (equal target nick) "\n"))))
+                (should (string-match-p (regexp-quote body) (buffer-string)))))))))))
+
+(ert-deftest zr-erc-notifications-display-is-local-and-toggleable ()
+  "Configured rules apply only in enabled conversations, including empty text."
+  (let ((zr-erc-display-rules
+         '((:source sender :replace-sender "")
+           (:source rendered :replace-text "")))
+        sent)
+    (cl-letf (((symbol-function 'notifications-notify)
+               (lambda (&rest options) (setq sent options) 7)))
+      (zr-erc-notifications-test--with-module
+        (zr-erc-notifications-test--with-conversation "bot"
+          (dolist (enabled '(nil t nil t))
+            (erc-zr-display-mode (if enabled 1 -1))
+            (erc-notifications-notify "bot" "hello")
+            (should (equal (plist-get sent :title) (if enabled "" "bot")))
+            (should (equal (plist-get sent :body) (if enabled "" "hello"))))
+          (erc-zr-display-mode 1)
+          (should (= (cl-count #'zr-erc-display--notification
+                               zr-erc-notifications-format-functions) 1))
+          (zr-erc-notifications-test--with-conversation "bot"
+            (erc-notifications-notify "bot" "hello")
+            (should (equal (plist-get sent :title) "bot"))
+            (should (equal (plist-get sent :body) "hello"))))))))
+
+(ert-deftest zr-erc-notifications-display-preserves-routing ()
+  "Aliases preserve native titles and the original conversation action."
+  (dolist (target '("#c" "bot"))
+    (dolist (private '(nil t))
+      (let ((zr-erc-display-rules
+             '((:source sender :replace-sender "Alias<&")))
+            sent lookup visited)
+        (cl-letf (((symbol-function 'notifications-notify)
+                   (lambda (&rest options) (setq sent options) 7))
+                  ((symbol-function 'erc-get-buffer)
+                   (lambda (nick &rest _) (setq lookup nick) (current-buffer)))
+                  ((symbol-function 'pop-to-buffer)
+                   (lambda (buffer &rest _) (setq visited buffer))))
+          (zr-erc-notifications-test--with-module
+            (zr-erc-notifications-test--with-conversation target
+              (erc-zr-display-mode 1)
+              (erc-notifications-notify "bot" "hello" private)
+              (should (equal (plist-get sent :title)
+                             (if (or private (equal target "bot")) "Alias&lt;&amp;"
+                               (format "Alias&lt;&amp; in %s" (current-buffer)))))
+              (should (equal lookup (and private (not (equal target "bot")) "bot")))
+              (funcall (plist-get sent :on-action))
+              (should (eq visited (current-buffer))))))))))
+
+(ert-deftest zr-erc-notifications-display-keeps-original-filtering ()
+  "Display changes preserve mention detection, own echoes and rule selectors."
+  (let ((zr-erc-display-rules
+         '((:source sender :replace-sender "Alias")
+           (:source rendered :replace-text "me: changed")))
+        (zr-erc-notifications-rules
+         '((:selector (:sender "^bot$" :body "^me:") :urgency critical)
+           (:selector (:sender "^Alias$" :rendered "changed") :notify nil)
+           (:selector (:body "muted") :notify nil)))
+        sent)
+    (cl-letf (((symbol-function 'notifications-notify)
+               (lambda (&rest options) (push options sent) 7)))
+      (zr-erc-notifications-test--with-module
+        (zr-erc-notifications-test--with-conversation "#c"
+          (erc-zr-display-mode 1)
+          (zr-erc-notifications-test--insert "bot" "hello")
+          (zr-erc-notifications-test--insert "me" "me: echo")
+          (zr-erc-notifications-test--insert "bot" "me: muted")
+          (should-not sent)
+          (zr-erc-notifications-test--insert "bot" "me: original")
+          (should (= (length sent) 1))
+          (should (eq (plist-get (car sent) :urgency) 'critical))
+          (should (equal (plist-get (car sent) :body) "me: changed")))))))
+
 (ert-deftest zr-erc-notifications-rule-context-and-overrides ()
   "Channel, sender, network, server, body, rendered text and tags can combine."
   (zr-erc-notifications-test--with-conversation "#catcat"
@@ -260,7 +366,14 @@
               (progn
                 (unless direct (zr-notify-mode 1))
                 (zr-erc-notifications-test--with-conversation "#c"
+                  (setq-local zr-erc-display-rules
+                              '((:source sender :replace-sender "other in Alias")
+                                (:source rendered :replace-text "显示正文")))
+                  (erc-zr-display-mode 1)
                   (erc-notifications-notify "other" "hi")
+                  (should (equal (plist-get seen :title)
+                                 (format "other in Alias in %s" (current-buffer))))
+                  (should (equal (plist-get seen :body) "显示正文"))
                   (should (eq (plist-get seen :urgency) 'critical))
                   (should (equal (plist-get seen :group) "ERC irc.example #c (critical)"))
                   (setq-local zr-erc-notifications-rules
@@ -318,7 +431,13 @@
             (progn
               (zr-notify-mode 1)
               (zr-erc-notifications-test--with-conversation "#c"
+                (setq-local zr-erc-display-rules
+                            '((:source sender :replace-sender "Alias")
+                              (:source rendered :replace-text "显示正文")))
+                (erc-zr-display-mode 1)
                 (erc-notifications-notify "other" "hello")
+                (should (equal (car seen) (format "Alias in %s" (current-buffer))))
+                (should (equal (cadr seen) "显示正文"))
                 (should (eq (plist-get (cddr seen) :urgency) 'critical))
                 (should-not (plist-member (cddr seen) :actions))
                 (should (equal zr-erc-notifications--last-id "termux-id"))
@@ -345,6 +464,30 @@
           (should (equal (mapcar (lambda (options) (plist-get options :urgency))
                                 (reverse seen))
                          '(critical low))))))))
+
+(ert-deftest zr-erc-notifications-nested-sends-format-nick-once ()
+  "An inner alias resembling the outer nickname is not replaced again."
+  (let ((zr-erc-display-rules '((:source sender :replace-sender "Outer")))
+        seen)
+    (cl-letf (((symbol-function 'notifications-notify)
+               (lambda (&rest options)
+                 (push options seen)
+                 (when (equal (plist-get options :body) "outer")
+                   (zr-erc-notifications-test--with-conversation "#inner"
+                     (setq-local zr-erc-display-rules
+                                 '((:source sender :replace-sender "bot in Alias")))
+                     (erc-zr-display-mode 1)
+                     (erc-notifications-notify "other" "inner")
+                     (should (equal (plist-get (car seen) :title)
+                                    (format "bot in Alias in %s" (current-buffer))))))
+                 7)))
+      (zr-erc-notifications-test--with-module
+        (zr-erc-notifications-test--with-conversation "#outer"
+          (erc-zr-display-mode 1)
+          (erc-notifications-notify "bot" "outer")
+          (should (equal (plist-get (cadr seen) :title)
+                         (format "Outer in %s" (current-buffer))))
+          (should-not zr-erc-notifications--nick))))))
 
 (ert-deftest zr-erc-notifications-replacement-per-conversation ()
   "Channels retain separate IDs; native ERC's global ID is left alone."

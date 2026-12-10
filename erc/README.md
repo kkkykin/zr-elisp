@@ -69,6 +69,16 @@ Enable all three in an existing session:
 Alternatively, require the file and add `match`, `notifications` and
 `zr-notifications` to `erc-modules` before connecting.
 
+When `erc-zr-display-mode` is enabled in a conversation, notifications use
+that buffer's `zr-erc-display-rules` for both nicknames and bodies. Sender,
+body and tag sources can rename the nickname; body and rendered sources can
+replace or hide text. Repeated matches, overlapping ranges and `:break`
+follow the same rules as chat display. For notifications, `rendered` is the
+formatted body before notification escaping. Mention/query detection and
+notification selectors still use the original message. Disabling the display
+mode restores the original notification text. Both files can be loaded
+independently and the modules can be enabled in either order.
+
 `zr-erc-notifications-rules` uses the same `:selector` as other zr-erc
 modules. Conditions in one selector must all match; string fields use
 case-sensitive Emacs regexps. Selectors can combine `:target` (channel or
@@ -319,6 +329,8 @@ following the same rule order and newest-first history order as ordinary names.
 `zr-erc-display` changes local presentation with overlays: replace the speaker
 name, replace selected text, or hide it by replacing it with an empty string.
 Rules default to nil. Loading the file does not enable the buffer-local mode.
+With `zr-notifications` enabled, these rules also format notification
+nicknames and bodies for the conversation.
 To enable it during ERC setup:
 
 ```elisp

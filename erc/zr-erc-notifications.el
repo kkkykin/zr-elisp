@@ -8,6 +8,7 @@
 ;; `notifications' modules.  Recognize IRCv3 relay senders with Unicode or
 ;; reserved separators, suppress notifications for our own echoed messages,
 ;; and configure notification settings with message selectors.
+;; Enabled display modules can format notification nicknames and bodies.
 ;; Android notifications use a stable group per network, target and urgency.
 ;; Loading this file does not enable any module.
 
@@ -45,10 +46,24 @@ This option supports buffer-local values."
   :type 'sexp
   :group 'zr-erc-notifications)
 
+(defcustom zr-erc-notifications-format-functions nil
+  "Functions tried to format an ERC notification's nickname and body.
+Each function receives the nickname, formatted body and original
+`zr-erc-context'.  Return a list (NICK BODY) to use for display, or nil to
+try the next function.  Notification rules run before these functions.
+`erc-zr-display-mode' installs a buffer-local function to apply its rules."
+  :type 'hook
+  :group 'zr-erc-notifications)
+
 (defvar zr-erc-notifications--settings nil
   "Settings dynamically bound while sending an ERC notification.
 Temporary backend wrappers read this binding so nested sends use their
 own settings.")
+
+(defvar zr-erc-notifications--nick nil
+  "Original and displayed nickname pair for the current notification.
+Backend wrappers bind this to nil after formatting, so routing and nested
+sends cannot replace a nickname twice.")
 
 (defvar-local zr-erc-notifications--last-id nil
   "Last backend notification ID for this conversation's default replacement.")
@@ -101,7 +116,7 @@ own settings.")
             :notify))))
 
 (defun zr-erc-notifications--notify (original &rest args)
-  "Call ORIGINAL with ARGS using this conversation's notification settings."
+  "Call ORIGINAL with formatted ARGS and this conversation's settings."
   (let* ((zr-erc-notifications--settings
           (zr-erc-notifications--settings (car args) (cadr args)))
          (custom-id (plist-member zr-erc-notifications--settings :replaces-id))
@@ -110,16 +125,32 @@ own settings.")
               (plist-get zr-erc-notifications--settings :replaces-id)
             zr-erc-notifications--last-id)))
     (when (plist-get zr-erc-notifications--settings :notify)
-      (let ((notifications (symbol-function 'notifications-notify))
-            (android (symbol-function 'android-notifications-notify)))
+      (let* ((context (zr-erc-context erc--parsed-response (cadr args)))
+             (context (plist-put context :sender
+                                 (or (plist-get context :sender) (car args))))
+             (formatted (run-hook-with-args-until-success
+                         'zr-erc-notifications-format-functions
+                         (car args) (cadr args) context))
+             (zr-erc-notifications--nick
+              (and formatted (cons (car args) (car formatted))))
+             ;; Keep the original nickname for ERC's conversation routing.
+             (args (if formatted
+                       (cons (car args) (cons (cadr formatted) (cddr args)))
+                     args))
+             (notifications (symbol-function 'notifications-notify))
+             (android (symbol-function 'android-notifications-notify)))
         (cl-letf (((symbol-function 'notifications-notify)
                    (lambda (&rest options)
-                     (apply notifications (zr-erc-notifications--arguments options))))
+                     (let ((options (zr-erc-notifications--arguments options))
+                           (zr-erc-notifications--nick nil))
+                       (apply notifications options))))
                   ((symbol-function 'android-notifications-notify)
                    ;; Keep the native function undefined on non-Android builds.
                    (and android
                         (lambda (&rest options)
-                          (apply android (zr-erc-notifications--arguments options t))))))
+                          (let ((options (zr-erc-notifications--arguments options t))
+                                (zr-erc-notifications--nick nil))
+                            (apply android options))))))
           (prog1 (apply original args)
             ;; OSC returns t without an ID; failed backends can return nil.
             (when (and (not custom-id)
@@ -128,9 +159,18 @@ own settings.")
               (setq zr-erc-notifications--last-id erc-notifications-last-notification))))))))
 
 (defun zr-erc-notifications--arguments (options &optional android)
-  "Apply the current ERC urgency to OPTIONS, and its group on ANDROID."
+  "Apply ERC settings and the displayed nickname to OPTIONS.
+Also apply the notification group on ANDROID."
   (let ((options (plist-put (copy-sequence options) :urgency
                             (plist-get zr-erc-notifications--settings :urgency))))
+    (when zr-erc-notifications--nick
+      (let ((original (erc-compat--xml-escape-string (car zr-erc-notifications--nick) t))
+            (displayed (erc-compat--xml-escape-string (cdr zr-erc-notifications--nick) t))
+            (title (plist-get options :title)))
+        (when (and title (or (equal title original)
+                             (string-prefix-p (concat original " in ") title)))
+          (setq options (plist-put options :title
+                                   (concat displayed (substring title (length original))))))))
     (if android
         (plist-put options :group (plist-get zr-erc-notifications--settings :group))
       options)))

@@ -4,6 +4,7 @@
 ;;; Commentary:
 ;; Enable `erc-zr-display-mode' to rename speakers or replace captured text.
 ;; Overlays leave messages and identities intact.
+;; Enabled `zr-notifications' uses the same rules for notification display.
 ;; Use `erc-fill-wrap-mode' with `erc-fill-wrap-merge' nil for visual wrapping.
 ;;; Code:
 (require 'zr-erc-common)
@@ -47,8 +48,12 @@ metadata, a plist with :text (the original token) and :label (its nickname).
 Input overlays refresh on edits only when input rules are configured;
 point movement never changes the display.  Disabling the mode removes
 overlays in both history and input, preserving the original text and labels.
+When `zr-notifications' is enabled, these rules also format notification
+nicknames and bodies in this conversation.
 Nil disables display changes.  This option supports buffer-local values."
   :type 'sexp :group 'zr-erc-display)
+
+(defvar zr-erc-notifications-format-functions nil)
 
 (defun zr-erc-display--replacement (replacement context value)
   "Evaluate REPLACEMENT using CONTEXT and match data for VALUE."
@@ -300,21 +305,44 @@ never search for a repeated match fragment."
                                       body begin finish shown (- sender-end start))))
                    (cons (+ start (car filled)) (+ start (cdr filled)))))))))))))
 
+(defun zr-erc-display--text-ranges (result context start end sender-end &optional reference)
+  "Locate RESULT's non-overlapping text changes in START..END using CONTEXT.
+SENDER-END bounds body changes; REFERENCE identifies a reply excerpt.
+Return (START END TEXT) entries in rule, source and match order."
+  (let (ranges)
+    (dolist (item (or (plist-get result :texts)
+                     (and (plist-get result :text) (list result))))
+      (when-let* ((range (zr-erc-display--locate
+                         item context start end sender-end reference)))
+        (unless (cl-some (lambda (r) (and (< (car range) (cadr r))
+                                        (< (car r) (cdr range))))
+                         ranges)
+          (push (list (car range) (cdr range) (plist-get item :text)) ranges))))
+    (nreverse ranges)))
+
 (defun zr-erc-display--apply (speaker-start speaker-end context start end &optional reference)
   "Apply CONTEXT to the speaker and its START..END message or REFERENCE body."
   (when-let* ((result (zr-erc-display--match context)))
     (when-let* ((name (plist-get result :sender)))
       (zr-erc-display--overlay speaker-start speaker-end name (plist-get context :sender)))
-    (let (applied-ranges)
-      (dolist (item (or (plist-get result :texts)
-                        (and (plist-get result :text) (list result))))
-        (when-let* ((range (zr-erc-display--locate
-                            item context start end speaker-end reference)))
-          (unless (cl-some (lambda (r) (and (< (car range) (cdr r))
-                                            (< (car r) (cdr range))))
-                           applied-ranges)
-            (push range applied-ranges)
-            (zr-erc-display--overlay (car range) (cdr range) (plist-get item :text))))))))
+    (dolist (range (zr-erc-display--text-ranges result context start end speaker-end reference))
+      (apply #'zr-erc-display--overlay range))))
+
+(defun zr-erc-display--notification (nick text context)
+  "Format notification NICK and TEXT using display rules for CONTEXT."
+  (when-let* ((result (zr-erc-display--match context)))
+    (list (or (plist-get result :sender) nick)
+          (with-temp-buffer
+            (insert text)
+            ;; Apply from right to left to preserve original source offsets.
+            (dolist (range (sort (zr-erc-display--text-ranges
+                                 result context (point-min) (point-max) (point-min))
+                                :key #'car :lessp #'>))
+              (pcase-let ((`(,start ,end ,replacement) range))
+                (goto-char start)
+                (delete-region start end)
+                (insert replacement)))
+            (buffer-string)))))
 
 (defun zr-erc-display--render-replies ()
   "Render reply references from original contexts, then update wrap widths."
@@ -443,12 +471,15 @@ never search for a repeated match fragment."
   "Apply name and text replacements in this buffer using overlays.
 Enabling refreshes retained history and explicitly configured input rules;
 disabling restores the original display.
+Also format this conversation's `zr-notifications' nicknames and bodies.
 No reconnect or channel rejoin is needed.  When `erc-fill-wrap-mode' is
 active, also update its indentation to match the displayed text."
-  ((add-hook 'erc-insert-post-hook #'zr-erc-display--insert 85 t)
+  ((add-hook 'zr-erc-notifications-format-functions #'zr-erc-display--notification nil t)
+   (add-hook 'erc-insert-post-hook #'zr-erc-display--insert 85 t)
    (add-hook 'erc-send-post-hook #'zr-erc-display--render-replies 85 t)
    (zr-erc-display-refresh))
-  ((remove-hook 'erc-insert-post-hook #'zr-erc-display--insert t)
+  ((remove-hook 'zr-erc-notifications-format-functions #'zr-erc-display--notification t)
+   (remove-hook 'erc-insert-post-hook #'zr-erc-display--insert t)
    (remove-hook 'erc-send-post-hook #'zr-erc-display--render-replies t)
    (zr-erc-display-refresh))
   t)
