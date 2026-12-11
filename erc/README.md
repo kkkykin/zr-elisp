@@ -29,10 +29,19 @@ in an existing conversation. `zr-multiline` is also buffer-local.
 `erc-update-modules` skips local modules.
 
 `zr-erc-reply` implements the IRCv3 `+reply` tag. Put point on a message
-and run `M-x zr-erc-reply`. Replies show the original sender and an excerpt
-on a separate line; click the excerpt or run `M-x zr-erc-reply-jump` to visit
-the original. With `fill-wrap`, the excerpt aligns with the body column
-and remains visible when consecutive speaker labels are merged.
+and run `M-x zr-erc-reply` to send the current draft as a reply. Replies
+are marked in the right fringe, or with `↪` at the end of the first line
+when the right fringe is hidden. Pause on a reply to highlight the original
+in the current window or see its excerpt if it is offscreen.
+Run `M-x zr-erc-reply-jump` anywhere in the reply to visit the original.
+
+`zr-erc-reply-context-when-offscreen` defaults to `t` for the echo area.
+Set it to `overlay` to show a temporary excerpt at the top of the selected
+window, or to `nil` to turn off offscreen excerpts.
+
+```elisp
+(setq zr-erc-reply-context-when-offscreen 'overlay)
+```
 
 From the repository root:
 
@@ -452,7 +461,7 @@ occurrence of the matched fragment. Position mapping depends on the source:
   Whitespace runs may change during ERC filling; the complete body must
   still match. Matches splitting a control sequence or a changed whitespace
   run are not replaced.
-- Reply references: verify the visible excerpt against the corresponding
+- Reply previews: verify the visible excerpt against the corresponding
   prefix of the original body, using the reply module's control conversion.
   A match extending beyond the truncated excerpt is not replaced. `rendered`
   offsets are usable when the original raw body is an exact suffix of that
@@ -463,7 +472,7 @@ Old history without retained
 message boundaries supports only its fallback line. Tag and sender sources
 support nickname replacement, not body text replacement. Empty matches do
 not insert text. All text replacements stay after the nickname and within
-their own message or reply reference.
+their own message or excerpt.
 
 Tag-based names are opt-in. Without `:regexp`, the entire source is group 0:
 
@@ -484,7 +493,7 @@ the other modules:
 | Source | Contents |
 | --- | --- |
 | `body` | Original message body, possibly with IRC formatting controls; no sender or tags. |
-| `rendered` (default) | ERC's formatted buffer text, usually nickname and body, without display overlays or the reply reference prefix; no protocol tags. |
+| `rendered` (default) | ERC's formatted buffer text, usually nickname and body, without display overlays; no protocol tags. |
 | `input` | Current input after `erc-input-marker`; only used when explicitly included in display rules. |
 | `sender` | Original IRC nickname, without the user/host suffix. |
 | `(:tag "+display-name")` | The decoded tag value after receive remapping. |
@@ -494,12 +503,8 @@ For such history, the fallback text is the retained line containing the
 speaker; formatting, timestamps and wrapping may affect its contents.
 History without ERC speaker properties cannot be transformed.
 
-Reply references, including those in locally sent replies, use the quoted
-message's own original context. Both name replacement and text replacement
-work there, including rules that only hide text. Reply summaries retain this
-context even with display mode off, so references can still be transformed
-after their original messages have been truncated from history. References
-created before the reply module retained this metadata remain unchanged.
+Reply previews apply nickname and text rules to the original message's saved
+context. The saved excerpt remains available if ERC truncates the original.
 
 Toggle with `M-x erc-zr-display-mode`; disabling restores names and body text.
 Enabling refreshes retained history. After changing rules, run
@@ -514,8 +519,8 @@ unchanged. Hovering over a replaced nickname shows its IRC nickname.
 Use ERC's `fill-wrap` module with display rules. It wraps at the window's
 width without inserting newlines, so hidden body prefixes and replacement
 text take their displayed width. `zr-display` remeasures the first-line
-indentation after applying overlays, including renamed speakers in reply
-references. Refreshing rules or disabling display also updates indentation.
+indentation after applying overlays. Refreshing rules or disabling display
+also updates indentation.
 With `zr-multiline` or `zr-display`, physical continuation lines align with
 the body column as well, preserving blank lines and the original indentation.
 This alignment survives ERC's native refilling and indentation adjustments.

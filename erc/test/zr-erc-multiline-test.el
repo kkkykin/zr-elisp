@@ -233,11 +233,7 @@
       (erc-zr-multiline-mode 1)
       (push "echo-message" zr-erc-multiline--caps)
       (cl-letf (((symbol-function 'erc-display-msg) (lambda (text) (push text displayed))))
-        ;; The reply transport advice must not add per-fragment reply tags.
-        (advice-add 'erc-server-send :around #'zr-erc-reply--send)
-        (unwind-protect
-            (zr-erc-multiline--send (make-erc-input :string "one\ntwo" :sendp t :insertp t))
-          (advice-remove 'erc-server-send #'zr-erc-reply--send)))
+        (zr-erc-multiline--send (make-erc-input :string "one\ntwo" :sendp t :insertp t)))
       (should-not displayed)
       (should (equal (mapcar #'car erc-server-flood-queue)
                      (list (concat "@+draft/reply=parent\\:\\sid BATCH +zr1 draft/multiline #test\r\n"

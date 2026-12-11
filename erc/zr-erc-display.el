@@ -8,7 +8,6 @@
 ;; Use `erc-fill-wrap-mode' with `erc-fill-wrap-merge' nil for visual wrapping.
 ;;; Code:
 (require 'zr-erc-common)
-(require 'button)
 (require 'erc-fill)
 
 (defgroup zr-erc-display nil "Local ERC message display." :group 'erc)
@@ -54,6 +53,7 @@ Nil disables display changes.  This option supports buffer-local values."
   :type 'sexp :group 'zr-erc-display)
 
 (defvar zr-erc-notifications-format-functions nil)
+(defvar zr-erc-reply-preview-functions nil)
 
 (defun zr-erc-display--replacement (replacement context value)
   "Evaluate REPLACEMENT using CONTEXT and match data for VALUE."
@@ -152,8 +152,8 @@ All effective text replacements are collected in rule and match order."
 (defun zr-erc-display--refill-wrap ()
   "Remeasure existing `erc-fill-wrap' prefixes after overlay changes.
 Use the live message metadata during insertion, and retained metadata for
-history.  Reuse ERC's display-width measurement, including reply prefixes,
-without inserting line breaks or revisiting consecutive-speaker detection."
+history.  Reuse ERC's display-width measurement without inserting line
+breaks or revisiting consecutive-speaker detection."
   (when erc-fill-wrap-mode
     (save-excursion
       (with-silent-modifications
@@ -320,56 +320,45 @@ Return (START END TEXT) entries in rule, source and match order."
           (push (list (car range) (cdr range) (plist-get item :text)) ranges))))
     (nreverse ranges)))
 
-(defun zr-erc-display--apply (speaker-start speaker-end context start end &optional reference)
-  "Apply CONTEXT to the speaker and its START..END message or REFERENCE body."
+(defun zr-erc-display--apply (speaker-start speaker-end context start end)
+  "Apply CONTEXT to the speaker and its START..END message."
   (when-let* ((result (zr-erc-display--match context)))
     (when-let* ((name (plist-get result :sender)))
       (zr-erc-display--overlay speaker-start speaker-end name (plist-get context :sender)))
-    (dolist (range (zr-erc-display--text-ranges result context start end speaker-end reference))
+    (dolist (range (zr-erc-display--text-ranges result context start end speaker-end))
       (apply #'zr-erc-display--overlay range))))
+
+(defun zr-erc-display--replace-text (text result context &optional reference)
+  "Apply RESULT to TEXT in CONTEXT, treating REFERENCE as an excerpt."
+  (with-temp-buffer
+    (insert text)
+    ;; Apply from right to left to preserve original source offsets.
+    (dolist (range (sort (zr-erc-display--text-ranges
+                         result context (point-min) (point-max) (point-min) reference)
+                        :key #'car :lessp #'>))
+      (pcase-let ((`(,start ,end ,replacement) range))
+        (goto-char start)
+        (delete-region start end)
+        (insert replacement)))
+    (buffer-string)))
 
 (defun zr-erc-display--notification (nick text context)
   "Format notification NICK and TEXT using display rules for CONTEXT."
   (when-let* ((result (zr-erc-display--match context)))
     (list (or (plist-get result :sender) nick)
-          (with-temp-buffer
-            (insert text)
-            ;; Apply from right to left to preserve original source offsets.
-            (dolist (range (sort (zr-erc-display--text-ranges
-                                 result context (point-min) (point-max) (point-min))
-                                :key #'car :lessp #'>))
-              (pcase-let ((`(,start ,end ,replacement) range))
-                (goto-char start)
-                (delete-region start end)
-                (insert replacement)))
-            (buffer-string)))))
+          (zr-erc-display--replace-text text result context))))
 
-(defun zr-erc-display--render-replies ()
-  "Render reply references from original contexts, then update wrap widths."
-  (let ((pos (point-min)))
-    (while (< pos (point-max))
-      (let ((context (get-text-property pos 'zr-erc-reply-speaker-context))
-            (end (next-single-property-change
-                  pos 'zr-erc-reply-speaker-context nil (point-max))))
-        (when context
-          (let* ((button (button-at pos))
-                 (limit (if button (1- (button-end button)) end)))
-            (remove-overlays pos (max end limit) 'zr-erc-display t)
-            (zr-erc-display--apply
-             pos end context
-             (if (and button (<= (+ end 2) limit)
-                      (string= (buffer-substring-no-properties end (+ end 2)) ": "))
-                 (+ end 2) limit)
-             limit t)))
-        (setq pos end))))
-  (zr-erc-display--refill-wrap))
-
-(defun zr-erc-display--message-start (start)
-  "Skip a reply reference button at message START."
-  (if-let* ((button (button-at start))
-            ((button-get button 'zr-erc-reply-parent)))
-      (min (point-max) (1+ (button-end button)))
-    start))
+(defun zr-erc-display--reply-preview (summary)
+  "Format reply SUMMARY using the original message's display rules."
+  (when-let* ((context (get-text-property 0 'zr-erc-reply-speaker-context summary))
+              (result (zr-erc-display--match context)))
+    (let* ((end (next-single-property-change
+                 0 'zr-erc-reply-speaker-context summary (length summary)))
+           (body (min (length summary) (+ end 2))))
+      (concat (or (plist-get result :sender) (substring-no-properties summary 0 end))
+              (substring-no-properties summary end body)
+              (zr-erc-display--replace-text
+               (substring-no-properties summary body) result context t)))))
 
 (defun zr-erc-display--render ()
   "Render speakers and bodies within retained message boundaries."
@@ -392,7 +381,6 @@ Return (START END TEXT) entries in rule, source and match order."
                      (limit (if property
                                 (next-single-property-change pos property nil (point-max))
                               (min (point-max) (1+ (line-end-position)))))
-                     (start (zr-erc-display--message-start start))
                      (data (or stored
                                (and summary (> (length summary) 0)
                                     (get-text-property 0 'zr-erc-reply-speaker-context summary))
@@ -402,7 +390,7 @@ Return (START END TEXT) entries in rule, source and match order."
                 (setq data (plist-put (copy-sequence data) :sender speaker))
                 (zr-erc-display--apply pos end data start limit)))
             (setq pos end))))
-      (zr-erc-display--render-replies))))
+      (zr-erc-display--refill-wrap))))
 
 (defun zr-erc-display--insert ()
   "Render the narrowed incoming message after ERC formatting."
@@ -412,8 +400,7 @@ Return (START END TEXT) entries in rule, source and match order."
       (put-text-property
        (point-min) (point-max) 'zr-erc-display-context
        (zr-erc-context erc-message-parsed
-                       (buffer-substring-no-properties
-                        (zr-erc-display--message-start (point-min)) (point-max)))))
+                       (buffer-substring-no-properties (point-min) (point-max)))))
     (zr-erc-display--render)))
 
 (defun zr-erc-display--input-rules-p ()
@@ -471,16 +458,18 @@ Return (START END TEXT) entries in rule, source and match order."
   "Apply name and text replacements in this buffer using overlays.
 Enabling refreshes retained history and explicitly configured input rules;
 disabling restores the original display.
-Also format this conversation's `zr-notifications' nicknames and bodies.
+Also format this conversation's `zr-notifications' and `zr-reply' previews.
 No reconnect or channel rejoin is needed.  When `erc-fill-wrap-mode' is
 active, also update its indentation to match the displayed text."
   ((add-hook 'zr-erc-notifications-format-functions #'zr-erc-display--notification nil t)
+   (add-hook 'zr-erc-reply-preview-functions #'zr-erc-display--reply-preview nil t)
    (add-hook 'erc-insert-post-hook #'zr-erc-display--insert 85 t)
-   (add-hook 'erc-send-post-hook #'zr-erc-display--render-replies 85 t)
+   (add-hook 'erc-send-post-hook #'zr-erc-display--refill-wrap 85 t)
    (zr-erc-display-refresh))
   ((remove-hook 'zr-erc-notifications-format-functions #'zr-erc-display--notification t)
+   (remove-hook 'zr-erc-reply-preview-functions #'zr-erc-display--reply-preview t)
    (remove-hook 'erc-insert-post-hook #'zr-erc-display--insert t)
-   (remove-hook 'erc-send-post-hook #'zr-erc-display--render-replies t)
+   (remove-hook 'erc-send-post-hook #'zr-erc-display--refill-wrap t)
    (zr-erc-display-refresh))
   t)
 

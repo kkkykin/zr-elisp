@@ -14,12 +14,11 @@
 ;; message and use M-x zr-erc-reply or M-RET to send it.  Input is literal
 ;; text, including a leading slash.  With zr-multiline, M-RET in the input
 ;; area opens its editor.  C-x C-s returns the draft before choosing a reply.
-;; Reply annotations are buttons: RET or mouse-2 visits the original
-;; message.  M-x zr-erc-reply-jump also works anywhere in a reply.
-;; The sender and a short excerpt are visible without following the button:
-;;   <alice> When shall we meet?
-;;   [↪ alice: When shall we meet?]
-;;   <bob> At ten.
+;; Replies are marked in the right fringe, or with ↪ at the end of the first
+;; line if the right fringe is hidden.  Put point on a reply to highlight the
+;; original or see a short excerpt when it is offscreen.  Customize
+;; `zr-erc-reply-context-when-offscreen' to choose where it appears.
+;; Use M-x zr-erc-reply-jump anywhere in a reply to visit the original.
 ;; `zr-erc-common' binds M-RET to its shared context action.  This module
 ;; registers the history reply handler while enabled.
 ;;
@@ -30,14 +29,13 @@
 ;; independently of ERC's SASL handshake.  With echo-message, outgoing
 ;; messages are displayed when echoed by the server, so they too have
 ;; IDs.  Without it, incoming messages can still be replied to.
-;; References resolve only in the current conversation's retained text;
-;; missing or truncated originals are shown by ID.  No history is fetched.
+;; References resolve within the current conversation's retained text.
+;; When the original is missing, show its saved excerpt or message ID.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'subr-x)
-(require 'button)
 (require 'text-property-search)
 (require 'erc)
 (require 'erc-common)
@@ -48,23 +46,39 @@
   :group 'erc
   :prefix "zr-erc-reply-")
 
+(defcustom zr-erc-reply-context-when-offscreen t
+  "Where to show the original message when it is outside the window.
+Use t for the echo area, `overlay' for the top of the selected window,
+or nil to hide offscreen context.  A visible original is highlighted."
+  :type '(choice (const :tag "Echo area" t)
+                 (const :tag "Window overlay" overlay)
+                 (const :tag "Off" nil))
+  :group 'zr-erc-reply)
+
 (defvar erc-zr-reply-mode)
 (defvar erc-message-parsed nil)
 (defvar erc-server-CAP-functions nil)
-(defvar erc-fill--wrap-last-msg)
 (defvar zr-erc-reply--cap-hook nil)
 (defvar zr-erc-reply--installed nil)
 (defvar zr-erc-reply--outgoing nil
   "Dynamically bound (TARGET . MSGID) while sending a reply.")
+(defvar zr-erc-reply-preview-functions nil
+  "Functions to format the original message's offscreen excerpt.
+Called with the saved summary in the conversation buffer.  The first
+non-nil return value is used as the excerpt.")
+(defvar zr-erc-reply--context-timer nil)
+(defvar zr-erc-reply--context-overlay nil)
+(defvar zr-erc-reply--preview-overlay nil)
+(defvar zr-erc-reply--context-echo nil)
 (defvar-local zr-erc-reply--caps nil)
 (defvar-local zr-erc-reply--pending nil)
 (defvar-local zr-erc-reply--offered nil)
 
-(defun zr-erc-reply--parse-tags (original string)
-  "Provide ERC's modern tag representation for STRING.
-Honor an explicit legacy format by calling ORIGINAL."
+(cl-defmethod erc--parse-message-tags :around
+  (string &context (zr-erc-reply--installed (eql t)))
+  "Parse STRING in ERC's modern tag format when replies are enabled."
   (if (eq erc-tags-format 'legacy)
-      (funcall original string)
+      (cl-call-next-method)
     (mapcar (lambda (pair) (cons (intern (car pair)) (cdr pair)))
             (zr-erc-parse-tags string))))
 
@@ -151,35 +165,42 @@ Honor an explicit legacy format by calling ORIGINAL."
         zr-erc-reply--offered nil)
   (zr-erc-reply--maybe-uninstall))
 
-(defun zr-erc-reply--local-display (original &rest args)
-  "Call local message display ORIGINAL with ARGS unless an echo is due."
-  (unless (zr-erc-reply--cap-p "echo-message")
-    (apply original args)))
+(defun zr-erc-reply--suppress-input-echo (input)
+  "Leave local display of INPUT to the server when an echo is due."
+  (when (and (erc-input-insertp input) (zr-erc-reply--cap-p "echo-message"))
+    (setf (erc-input-insertp input) nil)))
 
-(defun zr-erc-reply--display-message (original parsed type buffer msg &rest args)
-  "Suppress locally rendered chat MSG when PARSED will arrive as an echo.
-Pass TYPE, BUFFER and ARGS through to ORIGINAL for other messages."
-  (unless (and (null parsed)
-               (memq msg '(input-chan-privmsg input-query-privmsg
-                          input-chan-notice input-query-notice statusmsg-input))
-               (zr-erc-reply--cap-p "echo-message"))
-    (apply original parsed type buffer msg args)))
+(defun zr-erc-reply--suppress-command-echo (_string)
+  "Skip local display of slash-command chat when an echo is due."
+  (when (and (null erc-message-parsed)
+             (or (erc--check-msg-prop
+                  'erc--msg '(input-chan-privmsg input-query-privmsg
+                              input-chan-notice input-query-notice statusmsg-input
+                              ctcp-action-input ctcp-action-statusmsg-input))
+                 (erc--check-msg-prop 'erc--ctcp 'ACTION))
+             (zr-erc-reply--cap-p "echo-message"))
+    (setq erc-insert-this nil)))
 
-(defun zr-erc-reply--send (original string &optional force target)
-  "Add the selected reply tag to a matching outgoing STRING.
-Pass FORCE and TARGET to ORIGINAL without bypassing ERC's send queue."
-  (when (and zr-erc-reply--outgoing
-             (string-match "\\`\\(@[^ ]+ \\)?PRIVMSG \\([^ ]+\\) :" string)
+(defun zr-erc-reply--tag-message (string)
+  "Add the selected reply tag to a matching outgoing STRING."
+  (save-match-data
+    (if (and (string-match "\\`\\(@[^ ]+ \\)?PRIVMSG \\([^ ]+\\) :" string)
              (equal (erc-downcase (match-string 2 string))
                     (erc-downcase (car zr-erc-reply--outgoing))))
-    (unless (zr-erc-reply--cap-p "message-tags")
-      (user-error "This server has not acknowledged message-tags"))
-    (let ((tag (concat (zr-erc-message-tag-name "+reply") "="
-                       (zr-erc-tag-escape (cdr zr-erc-reply--outgoing)))))
-      (setq string (if (string-prefix-p "@" string)
-                       (concat "@" tag ";" (substring string 1))
-                     (concat "@" tag " " string)))))
-  (funcall original string force target))
+        (progn
+          (unless (zr-erc-reply--cap-p "message-tags")
+            (user-error "This server has not acknowledged message-tags"))
+          (let ((tag (concat (zr-erc-message-tag-name "+reply") "="
+                             (zr-erc-tag-escape (cdr zr-erc-reply--outgoing)))))
+            (if (string-prefix-p "@" string)
+                (concat "@" tag ";" (substring string 1))
+              (concat "@" tag " " string))))
+      string)))
+
+(cl-defmethod erc--server-send :around
+  (string force target &context (zr-erc-reply--outgoing cons))
+  "Send STRING with the active reply tag through ERC's queue."
+  (cl-call-next-method (zr-erc-reply--tag-message string) force target))
 
 (defun zr-erc-reply--find (id)
   "Find ID in the current conversation, even outside a narrowed region."
@@ -195,7 +216,7 @@ Pass FORCE and TARGET to ORIGINAL without bypassing ERC's send queue."
 
 (defun zr-erc-reply--summary (parsed)
   "Return a short, single-line, control-free summary of PARSED.
-Retain the original context on the nickname for optional display overlays."
+Retain the original context on the nickname for display rules."
   (truncate-string-to-width
    (replace-regexp-in-string
     "[[:cntrl:]]" " "
@@ -204,12 +225,7 @@ Retain the original context on the nickname for optional display overlays."
              'zr-erc-reply-speaker-context
              (zr-erc-context
               parsed
-              (buffer-substring-no-properties
-               (if-let* ((button (button-at (point-min)))
-                         ((button-get button 'zr-erc-reply-parent)))
-                   (min (point-max) (1+ (button-end button)))
-                 (point-min))
-               (point-max)))) ": "
+              (buffer-substring-no-properties (point-min) (point-max)))) ": "
             (erc-response.contents parsed)))
    72 nil nil "…"))
 
@@ -219,38 +235,32 @@ Retain the original context on the nickname for optional display overlays."
       (progn (push-mark) (widen) (goto-char pos))
     (user-error "Original message is no longer in this buffer: %s" id)))
 
-(defun zr-erc-reply--button (button)
-  "Visit the original message referred to by BUTTON."
-  (zr-erc-reply--visit (button-get button 'zr-erc-reply-parent)))
+(defun zr-erc-reply--summary-at (position)
+  "Return the summary at POSITION in the full conversation."
+  (when position
+    (save-restriction
+      (widen)
+      (get-text-property position 'zr-erc-reply-summary))))
 
-(defun zr-erc-reply--annotate (parent)
-  "Insert a reply button for PARENT on its own line in the narrowed message."
-  (let* ((pos (zr-erc-reply--find parent))
-         (summary (and pos (save-restriction
-                             (widen)
-                             (get-text-property pos 'zr-erc-reply-summary)))))
-    (goto-char (point-min))
-    (insert-text-button
-     (concat "[↪ "
-             (or summary
-                 (concat "Original unavailable: "
-                         (truncate-string-to-width
-                          (replace-regexp-in-string "[[:cntrl:]]" " " parent)
-                          40 nil nil "…")))
-             "]")
-     'action #'zr-erc-reply--button 'follow-link t
-     'zr-erc-reply-parent parent
-     'help-echo "Visit the original message in this conversation")
-    (insert "\n")))
-
-(defun zr-erc-reply--insert ()
-  "Annotate incoming replies before ERC fills the narrowed message."
-  (when (and erc-zr-reply-mode (erc-response-p erc-message-parsed)
-             (member (erc-response.command erc-message-parsed)
-                     '("PRIVMSG" "NOTICE")))
-    (when-let* ((parent (cdr (assoc "+reply"
-                                  (zr-erc-message-tags erc-message-parsed)))))
-      (save-excursion (zr-erc-reply--annotate parent)))))
+(defun zr-erc-reply--mark (parent)
+  "Mark the narrowed message as a reply to PARENT."
+  (add-text-properties
+   (point-min) (point-max)
+   (list 'zr-erc-reply-parent parent
+         'zr-erc-reply-reference
+         (zr-erc-reply--summary-at (zr-erc-reply--find parent))
+         'rear-nonsticky t))
+  (let* ((end (save-excursion (goto-char (point-min)) (pos-eol)))
+         ;; Anchor on the newline so ERC's speaker-width measurement
+         ;; never includes the text fallback.
+         (indicator (make-overlay end (1+ end) nil t)))
+    (overlay-put indicator 'zr-erc-reply-indicator t)
+    (overlay-put indicator 'evaporate t)
+    (overlay-put indicator 'before-string
+                 (propertize " ↪" 'face 'shadow
+                             'display '((when (> (cadr (window-fringes (get-buffer-window))) 0)
+                                          right-fringe left-triangle shadow))
+                             'help-echo "Visit original with M-x zr-erc-reply-jump"))))
 
 (defun zr-erc-reply--remember ()
   "Retain reply metadata after formatting, even when ERC discards PARSED."
@@ -262,55 +272,96 @@ Retain the original context on the nickname for optional display overlays."
        (point-min) (point-max)
        (list 'zr-erc-reply-msgid (cdr (assoc "msgid" tags))
              'zr-erc-reply-ids (zr-erc-message-ids erc-message-parsed)
-             'zr-erc-reply-parent (cdr (assoc "+reply" tags))
              'zr-erc-reply-summary (zr-erc-reply--summary erc-message-parsed)
-             'rear-nonsticky t)))))
+             'rear-nonsticky t))
+      (when-let* ((parent (cdr (assoc "+reply" tags))))
+        (zr-erc-reply--mark parent)))))
 
-(defun zr-erc-reply--outgoing-insert ()
-  "Annotate a locally displayed reply when echo-message is unavailable."
+(defun zr-erc-reply--remember-outgoing ()
+  "Mark a locally displayed reply when echo-message is unavailable."
   (when zr-erc-reply--outgoing
-    (save-excursion (zr-erc-reply--annotate (cdr zr-erc-reply--outgoing)))
-    (put-text-property (point-min) (point-max) 'zr-erc-reply-parent
-                       (cdr zr-erc-reply--outgoing))))
+    (zr-erc-reply--mark (cdr zr-erc-reply--outgoing))))
 
-(defun zr-erc-reply--align-annotation ()
-  "Include any leading margin timestamp in the annotation's wrap overlay."
-  (dolist (overlay (overlays-in (point-min) (point-max)))
-    (when (overlay-get overlay 'zr-erc-reply-wrap)
-      (move-overlay overlay (point-min) (overlay-end overlay)))))
+(defun zr-erc-reply--preview (position &optional original)
+  "Return the original message's excerpt for the reply at POSITION.
+Use ORIGINAL, its current buffer position, if available."
+  (if-let* ((summary (or (zr-erc-reply--summary-at original)
+                        (get-text-property position 'zr-erc-reply-reference))))
+      (or (run-hook-with-args-until-success 'zr-erc-reply-preview-functions summary)
+          (substring-no-properties summary))
+    (concat "Original unavailable: "
+            (truncate-string-to-width
+             (replace-regexp-in-string
+              "[[:cntrl:]]" " " (get-text-property position 'zr-erc-reply-parent))
+             40 nil nil "…"))))
 
-(defun zr-erc-reply--fill (original)
-  "Call filling function ORIGINAL on the message after its reply annotation.
-Keep the annotation outside filling and speaker merging.  For `fill-wrap',
-align it with the body column using an overlay.  The underlying prefixes
-stay uniform so ERC's native refiller still visits the whole message."
-  (if-let* ((start (point-min))
-            (annotation (if (eq (get-text-property start 'field) 'erc-timestamp)
-                            (next-single-property-change start 'field nil (point-max))
-                          start))
-            (button (button-at annotation))
-            ((button-get button 'zr-erc-reply-parent))
-            (body (1+ (button-end button)))
-            ((< body (point-max))))
-      (prog1
-          (save-restriction
-            (narrow-to-region body (point-max))
-            (funcall original))
-        ;; ERC stores metadata at the start of the complete message.
-        (when (and (bound-and-true-p erc-fill--wrap-last-msg)
-                   (equal (marker-position erc-fill--wrap-last-msg) body))
-          (set-marker erc-fill--wrap-last-msg start))
-        (when-let* ((prefix (get-text-property body 'line-prefix)))
-          (add-text-properties
-           start body (list 'line-prefix prefix
-                            'wrap-prefix (get-text-property body 'wrap-prefix)))
-          (remove-overlays start body 'zr-erc-reply-wrap t)
-          (let ((overlay (make-overlay start body nil t nil)))
-            (overlay-put overlay 'zr-erc-reply-wrap t)
-            (overlay-put overlay 'evaporate t)
-            (overlay-put overlay 'line-prefix
-                         '(space :width erc-fill--wrap-value)))))
-    (funcall original)))
+(defun zr-erc-reply--clear-preview-overlay ()
+  "Remove the window overlay showing an offscreen original."
+  (when zr-erc-reply--preview-overlay
+    (delete-overlay zr-erc-reply--preview-overlay)
+    (setq zr-erc-reply--preview-overlay nil)
+    (remove-hook 'pre-command-hook #'zr-erc-reply--clear-preview-overlay)))
+
+(defun zr-erc-reply--show-preview-overlay (window text)
+  "Show TEXT at the top of WINDOW until the next command."
+  (let* ((start (min (point-max) (max (point-min) (window-start window))))
+         (end (save-excursion (goto-char start) (pos-eol)))
+         (text (propertize
+                (truncate-string-to-width
+                 (replace-regexp-in-string "[[:cntrl:]]" " " text)
+                 (max 0 (1- (window-body-width window))) nil nil "…")
+                'face 'tooltip)))
+    ;; Keep the reply visible if point is on the first line of the window.
+    (if (or (= start end) (<= start (window-point window) end))
+        (progn
+          (setq zr-erc-reply--preview-overlay (make-overlay start start))
+          (overlay-put zr-erc-reply--preview-overlay 'before-string (concat text "\n")))
+      (setq zr-erc-reply--preview-overlay (make-overlay start end))
+      (overlay-put zr-erc-reply--preview-overlay 'display text))
+    (overlay-put zr-erc-reply--preview-overlay 'window window)
+    (overlay-put zr-erc-reply--preview-overlay 'priority 1000)
+    (overlay-put zr-erc-reply--preview-overlay 'line-prefix "")
+    (overlay-put zr-erc-reply--preview-overlay 'wrap-prefix "")
+    (add-hook 'pre-command-hook #'zr-erc-reply--clear-preview-overlay)))
+
+(defun zr-erc-reply--clear-context ()
+  "Remove the original-message highlight and any preview still displayed."
+  (zr-erc-reply--clear-preview-overlay)
+  (when zr-erc-reply--context-overlay
+    (delete-overlay zr-erc-reply--context-overlay))
+  (when (and zr-erc-reply--context-echo
+             (equal (current-message) zr-erc-reply--context-echo))
+    (message nil))
+  (setq zr-erc-reply--context-echo nil))
+
+(defun zr-erc-reply--show-context ()
+  "Show the original of the reply at point in the selected ERC window."
+  (zr-erc-reply--clear-context)
+  (let ((window (selected-window)))
+    (with-current-buffer (window-buffer window)
+      (when-let* ((erc-zr-reply-mode)
+                  ((derived-mode-p 'erc-mode))
+                  ((not (active-minibuffer-window)))
+                  (position (window-point window))
+                  (parent (get-text-property position 'zr-erc-reply-parent)))
+        (let ((original (zr-erc-reply--find parent)))
+          (cond
+           ((and original (<= (point-min) original)
+                 (pos-visible-in-window-p original window t))
+            (unless zr-erc-reply--context-overlay
+              (setq zr-erc-reply--context-overlay (make-overlay original original))
+              (overlay-put zr-erc-reply--context-overlay 'face 'highlight))
+            (overlay-put zr-erc-reply--context-overlay 'window window)
+            (move-overlay zr-erc-reply--context-overlay original
+                          (save-excursion (goto-char original) (pos-eol))
+                          (current-buffer)))
+           ((eq zr-erc-reply-context-when-offscreen 'overlay)
+            (zr-erc-reply--show-preview-overlay
+             window (concat "↪ " (zr-erc-reply--preview position original))))
+           ((and zr-erc-reply-context-when-offscreen (null (current-message)))
+            (let ((message-log-max nil))
+              (setq zr-erc-reply--context-echo
+                    (minibuffer-message "↪ %s" (zr-erc-reply--preview position original)))))))))))
 
 ;;;###autoload
 (defun zr-erc-reply ()
@@ -376,24 +427,14 @@ multiline replies in one batch.  Retain the draft if sending fails or quits."
       (zr-erc-reply--visit id)
     (user-error "No reply at point")))
 
-(defconst zr-erc-reply--advices
-  '((erc--parse-message-tags . zr-erc-reply--parse-tags)
-    (erc-server-send . zr-erc-reply--send)
-    (erc-display-msg . zr-erc-reply--local-display)
-    (erc--send-action-display . zr-erc-reply--local-display)
-    (erc-display-message . zr-erc-reply--display-message)
-    (erc-fill . zr-erc-reply--fill)
-    (erc-fill-wrap . zr-erc-reply--fill)))
-
 (defconst zr-erc-reply--hooks
   '((erc-after-connect zr-erc-reply--negotiate 0)
     (erc--server-post-connect-hook zr-erc-reply--reset 0)
     (erc-disconnected-hook zr-erc-reply--reset 0)
-    (erc-insert-modify-hook zr-erc-reply--insert -90)
-    (erc-insert-post-hook zr-erc-reply--align-annotation 80)
+    (erc-pre-send-functions zr-erc-reply--suppress-input-echo -90)
+    (erc-insert-pre-hook zr-erc-reply--suppress-command-echo -90)
     (erc-insert-post-hook zr-erc-reply--remember 90)
-    (erc-send-modify-hook zr-erc-reply--outgoing-insert -90)
-    (erc-send-post-hook zr-erc-reply--align-annotation 80)))
+    (erc-send-post-hook zr-erc-reply--remember-outgoing 90)))
 
 (defun zr-erc-reply--install ()
   "Install transport and display integration exactly once."
@@ -404,9 +445,7 @@ multiline replies in one batch.  Retain the draft if sending fails or quits."
     (puthash "CAP" zr-erc-reply--cap-hook erc-server-responses)
     (add-hook zr-erc-reply--cap-hook #'zr-erc-reply--cap)
     (pcase-dolist (`(,hook ,function ,depth) zr-erc-reply--hooks)
-      (add-hook hook function depth))
-    (pcase-dolist (`(,function . ,advice) zr-erc-reply--advices)
-      (advice-add function :around advice))))
+      (add-hook hook function depth))))
 
 (defun zr-erc-reply--maybe-uninstall ()
   "Remove integration after capability shutdown has completed.
@@ -428,8 +467,6 @@ in-flight echoes cannot create duplicate messages when disabling."
       (remhash "CAP" erc-server-responses))
     (pcase-dolist (`(,hook ,function ,_depth) zr-erc-reply--hooks)
       (remove-hook hook function))
-    (pcase-dolist (`(,function . ,advice) zr-erc-reply--advices)
-      (advice-remove function advice))
     (setq zr-erc-reply--installed nil)))
 
 ;;;###autoload (autoload 'erc-zr-reply-mode "zr-erc-reply" nil t)
@@ -437,10 +474,18 @@ in-flight echoes cannot create duplicate messages when disabling."
   "Send IRCv3 replies and navigate their original messages."
   ((add-hook 'zr-erc-context-action-functions #'zr-erc-reply--reply-at-point 90)
    (zr-erc-reply--install)
+   (unless zr-erc-reply--context-timer
+     (setq zr-erc-reply--context-timer
+           (run-with-idle-timer 0.125 t #'zr-erc-reply--show-context)))
    (dolist (buffer (zr-erc-reply--servers))
      (with-current-buffer buffer
        (when erc-server-connected (zr-erc-reply--negotiate)))))
   ((remove-hook 'zr-erc-context-action-functions #'zr-erc-reply--reply-at-point)
+   (when zr-erc-reply--context-timer
+     (cancel-timer zr-erc-reply--context-timer)
+     (setq zr-erc-reply--context-timer nil))
+   (zr-erc-reply--clear-context)
+   (setq zr-erc-reply--context-overlay nil)
    (dolist (buffer (zr-erc-reply--servers))
      (with-current-buffer buffer (zr-erc-reply--release)))
    (zr-erc-reply--maybe-uninstall)))

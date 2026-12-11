@@ -198,9 +198,8 @@ everything.  Matching does not disturb the caller's match data."
 (defun zr-erc--align-wrap-lines ()
   "Align physical continuation lines in the narrowed `fill-wrap' message.
 Keep ERC's text prefixes uniform so its native refiller still recognizes
-the complete message.  Skip the speaker's first line, including any reply
-annotation or margin timestamp before it, and use the wrap prefix for the
-remaining lines without changing their text or original indentation."
+the complete message.  Skip the speaker's first line and use the wrap
+prefix for the remaining lines without changing their text or indentation."
   (remove-overlays (point-min) (point-max) 'zr-erc-wrap-lines t)
   (when-let* (((bound-and-true-p erc-fill-wrap-mode))
               (speaker (text-property-not-all (point-min) (point-max) 'erc--speaker nil))
