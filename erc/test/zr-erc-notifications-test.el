@@ -4,6 +4,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'erc-fill)
+(require 'erc-sasl)
 (require 'zr-erc-notifications)
 (require 'zr-erc-display)
 (require 'zr-notify)
@@ -40,6 +41,32 @@
        (erc--initialize-markers nil nil)
        (erc-fill-wrap-mode 1)
        ,@body)))
+
+(defmacro zr-erc-notifications-test--with-server (&rest body)
+  "Run BODY with a separate ERC server buffer and offline process."
+  (declare (indent 0) (debug t))
+  `(with-temp-buffer
+     (erc-mode)
+     (setq erc-server-current-nick "me"
+           erc-session-server "irc.example"
+           erc-server-process
+           (make-pipe-process :name "notifications-test" :buffer (current-buffer)
+                              :noquery t :sentinel #'ignore :filter #'ignore))
+     (erc--initialize-markers nil nil)
+     (unwind-protect
+         (let ((erc-timer-hook nil)) ,@body)
+       (delete-process erc-server-process))))
+
+(defun zr-erc-notifications-test--batch (marker &optional type parent)
+  "Dispatch a BATCH with MARKER, TYPE and PARENT in this server buffer."
+  (erc-call-hooks
+   erc-server-process
+   (make-erc-response
+    :sender "irc.example" :command "BATCH"
+    :command-args (append (list marker) (and type (list type "#c")))
+    :unparsed (concat (and parent (concat "@batch=" parent " "))
+                      ":irc.example BATCH " marker
+                      (and type (concat " " type " #c"))))))
 
 (defun zr-erc-notifications-test--response (sender body &optional tags command)
   "Create a parsed message from SENDER with BODY, TAGS and COMMAND."
@@ -161,6 +188,120 @@
           (add-hook 'erc-desktop-notifications-skip-predicates (lambda (_) t))
           (zr-erc-notifications-test--insert "张三/onebot" "hello" "draft/relaymsg=bot")
           (should (= (length sent) 1)))))))
+
+(ert-deftest zr-erc-notifications-history-keeps-live-mentions-and-queries ()
+  "Playback stays visible without notifying; interleaved live chat notifies."
+  (dolist (type '("chathistory" "znc.in/playback"))
+    (dolist (target '("#c" "张三/onebot"))
+      (let ((zr-erc-notifications-rules '((:notify t))) sent)
+        (cl-letf (((symbol-function 'notifications-notify)
+                   (lambda (&rest options) (push options sent) 7)))
+          (zr-erc-notifications-test--with-module
+            (zr-erc-notifications-test--with-server
+              (let ((process erc-server-process))
+                (zr-erc-notifications-test--batch "+history" type)
+                (zr-erc-notifications-test--with-conversation target
+                  (setq erc-server-process process
+                        zr-erc-notifications--last-id 42)
+                  (dolist (nick '("other" "张三/onebot"))
+                    (zr-erc-notifications-test--insert
+                     nick "me: old message" "batch=history;draft/relaymsg=bot"))
+                  (should (string-match-p "old message" (buffer-string)))
+                  ;; Calls bypassing ERC's match API are suppressed as well.
+                  (let ((erc--parsed-response
+                         (zr-erc-notifications-test--response
+                          "other!u@h" "me: old direct" "batch=history")))
+                    (erc-notifications-notify "other" "me: old direct"))
+                  (should-not sent)
+                  (should (= zr-erc-notifications--last-id 42))
+                  (zr-erc-notifications-test--insert
+                   "张三/onebot" (if (erc-query-buffer-p) "live message" "me: live message")
+                   "draft/relaymsg=bot")
+                  (should (= (length sent) 1))
+                  (should (= (plist-get (car sent) :replaces-id) 42))
+                  (with-current-buffer (process-buffer process)
+                    (zr-erc-notifications-test--batch "-history"))
+                  (zr-erc-notifications-test--insert
+                   "张三/onebot" (if (erc-query-buffer-p) "next message" "me: next message")
+                   "draft/relaymsg=bot")
+                  (should (= (length sent) 2)))))))))))
+
+(ert-deftest zr-erc-notifications-nested-history-and-live-batches ()
+  "Nested batches inherit history; unrelated and reused batch IDs stay live."
+  (let (sent)
+    (cl-letf (((symbol-function 'notifications-notify)
+               (lambda (&rest options) (push options sent) 7)))
+      (zr-erc-notifications-test--with-module
+        (zr-erc-notifications-test--with-server
+          (let ((process erc-server-process) consumed)
+            ;; Model multiline's consuming handler at its real hook depth.
+            (add-hook (erc-get-hook "BATCH")
+                      (lambda (_process parsed)
+                        (when (member (car (erc-response.command-args parsed))
+                                      '("+multiline" "-multiline"))
+                          (push (gethash "multiline"
+                                         zr-erc-notifications--history-batches)
+                                consumed)
+                          t))
+                      -95 t)
+            (zr-erc-notifications-test--batch "+history" "chathistory")
+            (zr-erc-notifications-test--batch "+multiline" "draft/multiline" "history")
+            (zr-erc-notifications-test--batch "+nested" "custom" "multiline")
+            (zr-erc-notifications-test--batch "+live" "draft/multiline")
+            (zr-erc-notifications-test--with-conversation "#c"
+              (setq erc-server-process process)
+              (dolist (id '("history" "multiline" "nested"))
+                (zr-erc-notifications-test--insert
+                 "other" "me: playback" (concat "batch=" id)))
+              (should-not sent)
+              (zr-erc-notifications-test--insert "other" "me: live" "batch=live")
+              (should (= (length sent) 1))
+              (with-current-buffer (process-buffer process)
+                (zr-erc-notifications-test--batch "-nested")
+                (zr-erc-notifications-test--batch "-multiline")
+                (should (equal consumed '(nil t)))
+                (zr-erc-notifications-test--batch "-history")
+                (should (zerop (hash-table-count zr-erc-notifications--history-batches)))
+                (zr-erc-notifications-test--batch "+multiline" "draft/multiline"))
+              (zr-erc-notifications-test--insert
+               "other" "me: reused batch" "batch=multiline")
+              (should (= (length sent) 2)))))))))
+
+(ert-deftest zr-erc-notifications-history-is-per-connection-and-reset ()
+  "Connections isolate batch IDs; reconnect and disable discard history state."
+  (zr-erc-notifications-test--with-module
+    (zr-erc-notifications-test--with-server
+      (let ((first erc-server-process))
+        (zr-erc-notifications-test--batch "+history" "chathistory")
+        (zr-erc-notifications-test--with-server
+          (let ((second erc-server-process))
+            (zr-erc-notifications-test--with-conversation "#c"
+              (let ((erc--parsed-response
+                     (zr-erc-notifications-test--response
+                      "other!u@h" "me: hi" "batch=history")))
+                (setq erc-server-process first)
+                (should (zr-erc-notifications--history-p))
+                (setq erc-server-process second)
+                (should-not (zr-erc-notifications--history-p))))))
+        (run-hook-with-args 'erc-disconnected-hook "me" "host" "reason")
+        (should-not zr-erc-notifications--history-batches)
+        (dolist (sasl '(nil t))
+          (let ((erc-sasl-mode sasl) (erc-networks-mode t) sent)
+            (zr-erc-notifications-test--batch "+history" "chathistory")
+            (cl-letf (((symbol-function 'erc-server-send)
+                       (lambda (line &rest _) (push line sent))))
+              (run-hooks 'erc--server-post-connect-hook))
+            (should-not zr-erc-notifications--history-batches)
+            (should (equal (reverse sent)
+                           (if sasl '("CAP REQ :batch")
+                             '("CAP REQ :batch" "CAP END"))))))
+        (zr-erc-notifications-test--batch "+history" "chathistory")
+        (erc-zr-notifications-mode -1)
+        (should-not zr-erc-notifications--history-batches)
+        (should-not (memq #'zr-erc-notifications--batch
+                          (symbol-value (erc-get-hook "BATCH"))))
+        (should-not (memq #'zr-erc-notifications--negotiate
+                          erc--server-post-connect-hook))))))
 
 (ert-deftest zr-erc-notifications-display-nick-and-body ()
   "Sender, body and tag rules format mentions and queries before escaping."

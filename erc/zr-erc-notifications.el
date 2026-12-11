@@ -6,8 +6,8 @@
 
 ;; Enable `erc-zr-notifications-mode' alongside ERC's `match' and
 ;; `notifications' modules.  Recognize IRCv3 relay senders with Unicode or
-;; reserved separators, suppress notifications for our own echoed messages,
-;; and configure notification settings with message selectors.
+;; reserved separators, suppress notifications for history playback and our
+;; own echoed messages, and configure settings with message selectors.
 ;; Enabled display modules can format notification nicknames and bodies.
 ;; Android notifications use a stable group per network, target and urgency.
 ;; Loading this file does not enable any module.
@@ -16,6 +16,8 @@
 
 (require 'zr-erc-common)
 (require 'erc-desktop-notifications)
+
+(defvar erc-zr-notifications-mode)
 
 (defgroup zr-erc-notifications nil
   "ERC notification settings and relay sender recognition."
@@ -33,7 +35,8 @@ Selectors can match :target for channel or query names, :network, :server,
 the original message, before display replacements; :rendered is the
 formatted body.
 Nil :selector matches every notification.  :notify defaults to t; nil
-suppresses matching notifications.  Our own echoes are always suppressed.
+suppresses matching notifications.  History playback and our own echoes
+are always suppressed.
 Urgency defaults to normal.  Android's default group includes the network
 or server, target and urgency.  An explicit :group overrides that name;
 use one fixed urgency for each explicit group because Android retains
@@ -67,6 +70,67 @@ sends cannot replace a nickname twice.")
 
 (defvar-local zr-erc-notifications--last-id nil
   "Last backend notification ID for this conversation's default replacement.")
+
+(defvar-local zr-erc-notifications--history-batches nil
+  "Hash table of active history batch IDs in this server buffer.
+Nested batches inherit their parent's history status.")
+
+(defun zr-erc-notifications--batch (_process parsed)
+  "Observe history BATCH boundaries in PARSED without consuming them."
+  (let* ((args (erc-response.command-args parsed))
+         (marker (car args))
+         (id (and marker (> (length marker) 1) (substring marker 1))))
+    (when id
+      (cond
+       ((string-prefix-p "+" marker)
+        (unless zr-erc-notifications--history-batches
+          (setq zr-erc-notifications--history-batches
+                (make-hash-table :test #'equal)))
+        (if (or (member (cadr args) '("chathistory" "znc.in/playback"))
+                (gethash (cdr (assoc "batch" (zr-erc-message-tags parsed)))
+                         zr-erc-notifications--history-batches))
+            (puthash id t zr-erc-notifications--history-batches)
+          (remhash id zr-erc-notifications--history-batches)))
+       ((and (string-prefix-p "-" marker)
+             zr-erc-notifications--history-batches)
+        (remhash id zr-erc-notifications--history-batches)))))
+  nil)
+
+(defun zr-erc-notifications--history-p ()
+  "Return non-nil if the current message belongs to a history batch."
+  (when-let* ((id (cdr (assoc "batch" (zr-erc-message-tags erc--parsed-response))))
+              (server (erc-server-buffer))
+              ((buffer-live-p server)))
+    (with-current-buffer server
+      (and zr-erc-notifications--history-batches
+           (gethash id zr-erc-notifications--history-batches)))))
+
+(defun zr-erc-notifications--reset (&rest _)
+  "Discard history batch state for this connection."
+  (setq zr-erc-notifications--history-batches nil))
+
+(defun zr-erc-notifications--setup ()
+  "Install or remove history tracking in the current ERC server buffer."
+  (when (erc--server-buffer-p)
+    (if erc-zr-notifications-mode
+        (progn
+          ;; Observe boundaries before multiline consumes and reconstructs them.
+          (add-hook (erc-get-hook "BATCH") #'zr-erc-notifications--batch -100 t)
+          (add-hook 'erc-disconnected-hook #'zr-erc-notifications--reset nil t)
+          (when erc-server-connected
+            (erc-server-send "CAP REQ :batch" t)))
+      (remove-hook (erc-get-hook "BATCH") #'zr-erc-notifications--batch t)
+      (remove-hook 'erc-disconnected-hook #'zr-erc-notifications--reset t)
+      (zr-erc-notifications--reset))))
+
+(defun zr-erc-notifications--negotiate ()
+  "Request history batch markers before the opening login exchange."
+  (zr-erc-notifications--reset)
+  (zr-erc-notifications--setup)
+  (erc-server-send "CAP REQ :batch" t)
+  ;; SASL owns CAP END when authentication is in progress.
+  (unless (bound-and-true-p erc-sasl-mode)
+    (erc-server-send "CAP END" t)))
 
 (defun zr-erc-notifications--parsed-nick (original parsed)
   "Recognize a relay sender in PARSED when ORIGINAL rejects its nickname."
@@ -107,8 +171,9 @@ sends cannot replace a nickname twice.")
                              (if network (concat network " ") "") target urgency))))))
 
 (defun zr-erc-notifications--skip-p (match)
-  "Suppress MATCH when its sender is us or its notification rules disable it."
-  (or (when-let* ((nick (erc-match-nick match)))
+  "Suppress MATCH for history, our own echoes or disabled notification rules."
+  (or (zr-erc-notifications--history-p)
+      (when-let* ((nick (erc-match-nick match)))
         (erc-current-nick-p nick))
       (not (plist-get
             (zr-erc-notifications--settings
@@ -124,7 +189,8 @@ sends cannot replace a nickname twice.")
           (if custom-id
               (plist-get zr-erc-notifications--settings :replaces-id)
             zr-erc-notifications--last-id)))
-    (when (plist-get zr-erc-notifications--settings :notify)
+    (when (and (not (zr-erc-notifications--history-p))
+               (plist-get zr-erc-notifications--settings :notify))
       (let* ((context (zr-erc-context erc--parsed-response (cadr args)))
              (context (plist-put context :sender
                                  (or (plist-get context :sender) (car args))))
@@ -181,13 +247,21 @@ Also apply the notification group on ANDROID."
 
 ;;;###autoload (autoload 'erc-zr-notifications-mode "zr-erc-notifications" nil t)
 (define-erc-module zr-notifications nil
-  "Recognize relay senders, suppress our own echoes and configure notifications.
+  "Recognize relay senders, suppress history and echoes, configure notifications.
 Use alongside ERC's `match' and `notifications' modules.  Android groups
 include the network, conversation and urgency unless overridden by a rule."
-  ((add-hook 'erc-desktop-notifications-skip-predicates #'zr-erc-notifications--skip-p)
+  ((unless (erc-get-hook "BATCH")
+     (puthash "BATCH" 'erc-server-BATCH-functions erc-server-responses))
+   (add-hook 'erc-mode-hook #'zr-erc-notifications--setup)
+   (add-hook 'erc--server-post-connect-hook #'zr-erc-notifications--negotiate)
+   (erc-buffer-do #'zr-erc-notifications--setup)
+   (add-hook 'erc-desktop-notifications-skip-predicates #'zr-erc-notifications--skip-p)
    (pcase-dolist (`(,function ,where ,advice) zr-erc-notifications--advices)
      (advice-add function where advice)))
-  ((remove-hook 'erc-desktop-notifications-skip-predicates #'zr-erc-notifications--skip-p)
+  ((remove-hook 'erc-mode-hook #'zr-erc-notifications--setup)
+   (remove-hook 'erc--server-post-connect-hook #'zr-erc-notifications--negotiate)
+   (erc-buffer-do #'zr-erc-notifications--setup)
+   (remove-hook 'erc-desktop-notifications-skip-predicates #'zr-erc-notifications--skip-p)
    (pcase-dolist (`(,function ,_where ,advice) zr-erc-notifications--advices)
      (advice-remove function advice))))
 

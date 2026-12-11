@@ -74,7 +74,8 @@ also sends a Unicode `RELAYMSG`: configure the isolated Ergo with
 
 `zr-notifications` extends ERC's native `match` and `notifications` modules.
 It recognizes senders such as `张三-123/onebot` on messages tagged with
-`relaymsg`, and suppresses notifications for your own echoed messages.
+`relaymsg`, and suppresses notifications for history playback and your own
+echoed messages.
 The default `zr-erc-message-tag-receive-remap` maps `draft/relaymsg` to
 `relaymsg`; tag selectors use the canonical name. Native mention/query
 detection and skip predicates remain in use. Channel messages without a
@@ -92,6 +93,15 @@ Enable all three in an existing session:
 
 Alternatively, require the file and add `match`, `notifications` and
 `zr-notifications` to `erc-modules` before connecting.
+
+The module requests IRCv3 `batch` before login so Ergo marks automatic
+playback from the first connection. Messages in `chathistory` and
+`znc.in/playback` batches, including nested multiline batches, stay visible
+without sending notifications. Interleaved live messages still notify.
+Batch state is separate for each connection and clears on disconnect.
+Enabling the module on an existing connection requests `batch` immediately;
+disabling it leaves the shared capability available to other modules.
+Servers must support history batch markers for playback suppression.
 
 When `erc-zr-display-mode` is enabled in a conversation, notifications use
 that buffer's `zr-erc-display-rules` for both nicknames and bodies. Sender,
@@ -126,7 +136,7 @@ The rules also support `setq-local` in a conversation buffer.
 
 | Setting | Default | Override |
 | --- | --- | --- |
-| `:notify` | `t` | `nil` suppresses matching notifications; own echoes are always suppressed. |
+| `:notify` | `t` | `nil` suppresses matching notifications; history playback and own echoes are always suppressed. |
 | `:urgency` | `normal` | `low`, `normal` or `critical`; `nil` resets to `normal`. |
 | `:group` | Network/server, target and urgency | A fixed Android notification category; `nil` restores the generated name. |
 | `:replaces-id` | Last notification ID for this conversation buffer | A backend ID to replace, or `nil` to create a new notification each time. |
