@@ -212,7 +212,7 @@ HTTP 客户端请求统一使用 `zr-http`，需要本机安装 curl。内置默
         :headers (("User-Agent" . "zr-elisp"))))
 ;; inherit 使用 curl 的代理环境变量；nil 直连；明确代理忽略 no_proxy。
 (setq zr-mpv-http-options '(:timeout 10))
-(setq zr-erc-upload-http-options
+(setq zr-upload-http-options
       '(:timeout 120 :proxy "http://127.0.0.1:7890"))
 (setq zr-tramp-webdav-http-options
       (lambda (file)
@@ -229,7 +229,7 @@ HTTP 客户端请求统一使用 `zr-http`，需要本机安装 curl。内置默
 包级配置包括 `zr-mpv-http-options`、`zr-rclone-http-options`、
 `zr-tramp-rcrc-http-options`、`zr-tramp-webdav-http-options`、
 `zr-ffmpeg-http-options`、`zr-erc-link-http-options`、
-`zr-erc-upload-http-options` 和 `nnopds-http-options`。
+`zr-upload-http-options` 和 `nnopds-http-options`。
 `:headers` 按名称忽略大小写合并。字段值为 `nil` 时删除继承字段，
 `:headers nil` 清空继承的 headers。`:curl-arguments` 则整体覆盖。curl 程序路径用
 `:curl-program` 配置。额外参数用于代理、证书、协议版本等传输设置；
@@ -311,6 +311,85 @@ ERC 可额外启用 [zr-notifications](erc/README.md#notifications)，识别含 
 Windows 上执行 `M-x zr-windows-register-emacs-shortcut`，可创建或修复当前用户
 开始菜单中的 `Emacs.lnk`，并将通知应用标识设置为 `GNU.Emacs`。已有快捷方式
 保留目标和启动参数；也可通过 Lisp 调用传入其他 `.lnk` 路径。
+
+## 文件上传
+
+`zr-upload` 可独立上传本地文件，支持后端回退、最低保留时间、取消和临时文件清理。
+`M-x zr-upload-file` 选择文件并异步上传，成功后把 URL 放入 kill ring；
+加前缀参数可选择后端。加载库不依赖 ERC，也不向当前 buffer 插入文本。
+
+```elisp
+(require 'zr-upload)
+(setq zr-upload-expiry-hours 24)
+(setq zr-upload-http-options '(:timeout 120))
+
+;; 上传完成后复制 URL；原文件保留。
+(zr-upload-file "/tmp/attachment.png")
+;; 接管临时文件，完成、失败、取消或启动错误时删除它。
+(zr-upload-file "/tmp/disposable.png" :temporary t)
+;; 显式选择后端，并保留任务用于取消或查询结果。
+(setq my-upload-job (zr-upload-file "/tmp/attachment.png" :backend 'tempfile))
+(zr-upload-cancel my-upload-job)
+```
+
+`:callback` 接收 `(URL nil)` 或 `(nil ERROR-STRING)`，取消也只通知一次。
+回调可能在调用返回前执行。任务提供 `zr-upload-job-done`、`zr-upload-job-url`
+和 `zr-upload-job-error`；后端失败记录可用 `zr-upload-job-errors` 查看。
+上传开始时捕获后端函数、保留时间和 HTTP 配置。原 buffer 关闭后上传继续，
+后台会使用临时 buffer；需要随编辑器关闭取消时，由调用方保留任务并取消它。
+
+Org 可以使用回调在原来的位置插入链接。这里用 marker 跟踪异步上传期间的编辑，
+原 buffer 关闭时把 URL 放入 kill ring：
+
+```elisp
+(let ((position (copy-marker (point) t)))
+  (zr-upload-file
+   "/tmp/attachment.png"
+   :callback
+   (lambda (url error)
+     (unwind-protect
+         (if error
+             (message "上传失败：%s" error)
+           (if-let* ((buffer (marker-buffer position)) ((buffer-live-p buffer)))
+               (with-current-buffer buffer
+                 (save-excursion
+                   (goto-char position)
+                   (insert (org-link-make-string url "附件"))))
+             (kill-new url)))
+       (set-marker position nil)))))
+```
+
+`zr-upload-backend-rules` 按 MIME 类型选择后端顺序，默认是
+`((".*" litterbox tempfile tmp0 beacon))`。第一条匹配规则生效，末尾的 `".*"`
+处理剩余类型；没有匹配规则会在上传前报错。图片类型通过文件内容识别，其他类型
+按文件名判断。每个后端只尝试一次，超时、HTTP 错误、无效响应等会继续尝试下一个。
+所有后端失败时回调收到各后端的原因。上传需要本机 curl。
+
+| Backend | API limit per file/request | Retention | Shared link |
+| --- | --- | --- | --- |
+| `litterbox` | — | 1, 12, 24 or 72 hours | Direct file |
+| [`beacon`](https://beacon.host/file-upload-api) | 4 MB per anonymous request | 24 hours | Direct file |
+| [`tempfile`](https://tempfile.org/api) | 100 MB per file | 1, 6, 24 or 48 hours | Direct image or GET download |
+| [`tmp0`](https://tmp0.cc/blog/the-api-written-down) | 2 GB per file | Images: up to 30 days; other GET links: up to 7 days | Direct image or signed GET download |
+
+内置后端均可匿名上传，`zr-upload-expiry-hours` 默认 1 小时，向上取整到后端
+支持的最短时长。后端不能满足时会在上传前失败，转而尝试下一项。TempFile 和 tmp0
+对支持的图片返回直接预览 URL；其他文件返回可 GET 下载的链接。tmp0 的其他文件
+经过上传和签名两次请求，签名没有 IP 绑定或一次性限制，最长 168 小时。
+取消会覆盖两次请求。tmp0 可能移除图片元数据，存储字节可能与原文件不同。
+
+`zr-upload-backends` 是后端名称与函数的 alist。新增后端函数接收本地 FILE 和
+CALLBACK，返回无参数的取消函数；成功调用 `(funcall CALLBACK URL nil)`，
+失败调用 `(funcall CALLBACK nil ERROR-STRING)`。URL 必须是直接返回文件内容的
+HTTP(S) GET 地址。后端允许同步回调。
+
+```elisp
+(add-to-list 'zr-upload-backends '(my-host . my-upload-function))
+(setq zr-upload-backend-rules '((".*" my-host litterbox)))
+```
+
+ERC 的文件路径插入、剪贴板上传和链接文本格式化统一由
+[`zr-erc-media`](erc/README.md#file-paths) 提供。
 
 ## 验证
 

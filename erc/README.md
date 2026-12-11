@@ -19,7 +19,7 @@ Alternatively, configure ERC's module list before connecting:
 ```
 
 The other global module names are `zr-stitch`, `zr-completion`, `zr-link`,
-`zr-upload` and `zr-notifications`.
+`zr-media` and `zr-notifications`.
 After changing `erc-modules` in an existing session, run
 `M-x erc-update-modules` to enable listed global modules. If they are already
 enabled through this list or earlier configuration, changing rules takes
@@ -202,11 +202,11 @@ Use `complete-symbol` (`C-M-i`) to complete from the original conversation's
 members, channels, history and `zr-erc-completion-rules`, including insertion
 templates and mention labels. The compose keymap only binds `C-x C-s`.
 Other keys retain their major-mode bindings, including Org's `TAB` cycling.
-Clipboard uploads (`yank-media`) and `zr-erc-upload-file` also work, using the
+Clipboard uploads (`yank-media`) and `zr-erc-media-upload-file` also work, using the
 conversation's upload settings. Completed links are inserted at the position
 where uploading started, even when the cursor or selected buffer has moved.
-`zr-erc-upload-auto-send` is ignored in compose buffers so links remain in the
-draft. Wait for pending uploads or use `zr-erc-upload-cancel` before finishing
+`zr-erc-media-auto-send` is ignored in compose buffers so links remain in the
+draft. Wait for pending uploads or use `zr-erc-media-cancel` before finishing
 or switching methods; cancelling or closing the editor cancels its uploads.
 
 The module negotiates IRCv3 `batch` and `draft/multiline`, matching Ergo's
@@ -574,125 +574,102 @@ and `erc-fill-wrap-refill-buffer` after font-size changes. Ordinary
 `erc-fill-variable` and `erc-fill-static` still insert hard breaks before
 display replacements and do not get this alignment update.
 
-## File uploads
+## File paths
+
+`M-x zr-erc-media-insert-file` selects a regular file with ordinary Emacs file
+completion and inserts its full path at point in the draft, including any
+TRAMP prefix. For example, selecting a WebDAV file inserts
+`/webdavs:alice@example.org:/dav/upload/photos/cat.png`. The command works
+without enabling the module; invoked from history, it appends to the input
+area. File selection queries metadata without reading file content.
+
+`zr-erc-media-directory` optionally sets the initial selection directory.
+The default, nil, uses the originating conversation's `default-directory`.
+The configured directory is a starting point; any regular file can be selected.
+For WebDAV paths, load `zr-tramp-webdav`:
 
 ```elisp
-(require 'zr-erc-upload)
-(erc-zr-upload-mode 1)
-;; Or add zr-upload to erc-modules before connecting.
+(require 'zr-tramp-webdav)
+(require 'zr-erc-media)
+(setq zr-erc-media-directory "/webdavs:alice@example.org:/dav/upload/")
 ```
 
-In a connected channel or query, `M-x yank-media` uploads a clipboard image
-or local files copied from a file manager, then appends each resulting link
-to the input area for review and manual sending, adding a space when needed.
-Supported file selections are `text/uri-list` and GNOME, KDE and MATE copied
-files. A clipboard “cut” operation uploads a copy and leaves the source intact.
-`M-x zr-erc-upload-file` selects a local file directly and also works without
-enabling the module. With a prefix argument, it prompts for the backend.
-
-The default rule is `(".*" litterbox tempfile tmp0 beacon)`, with automatic fallback.
-Curl must be installed. Uploads run asynchronously. Set
-`zr-erc-upload-auto-send` to non-nil to send each link
-as a literal chat message through ERC's normal send pipeline, preserving
-draft input. If the connection or conversation target changes while
-uploading, the link is reported in the error message instead of being
-inserted or sent.
-
-Built-in backends share GET URLs that return the file itself without a download
-page. PNG, JPEG, GIF, WebP and SVG images use inline image URLs on TempFile and
-tmp0. Other files, including documents and archives, use GET download URLs and
-may trigger the browser's save dialog. Each service enforces its own size and
-file type limits; rejected uploads automatically fall back to the next backend.
-
-These settings also support `setq-local` in a conversation:
-
-```elisp
-;; Optional: use different orders for specific MIME types, then a catch-all rule.
-(setq zr-erc-upload-backend-rules
-      '(("\\`image/" litterbox tempfile tmp0 beacon)
-        ("\\`application/pdf\\'" tempfile beacon litterbox tmp0)
-        ("\\`application/zip\\'" tempfile litterbox tmp0 beacon)
-        (".*" litterbox tempfile tmp0 beacon)))
-(setq zr-erc-upload-expiry-hours 24) ; Minimum retention, rounded up per service.
-(setq zr-erc-upload-auto-send t) ; Optional: send links directly.
-(setq zr-erc-upload-link-format "[%f](%u)") ; Default: "%u"; %% means %.
-(setq zr-erc-upload-http-options
-      '(:timeout 120 :proxy "http://127.0.0.1:7890"))
-;; A formatter may instead receive the URL and original filename:
-(setq zr-erc-upload-link-format
-      (lambda (url file)
-        (format "%s: %s" (file-name-nondirectory file) url)))
-```
-
-The selected backend order and functions, expiry, HTTP options, formatter and auto-send
-setting are captured when uploading starts.
-The formatter must return a nonempty single line.
-Requests use `zr-http`; `zr-erc-upload-http-options` overrides
-`zr-http-default-options` and defaults to `(:timeout 120)` per HTTP request.
-`M-x zr-erc-upload-cancel` cancels pending uploads in the current buffer.
-Closing the buffer or disabling the module also cancels its uploads.
-Temporary clipboard images and curl response buffers are cleaned up on
-completion, cancellation and failure.
-
-`zr-erc-upload-backend-rules` selects a nonempty backend order by MIME type.
-The first matching regexp wins. Use a final `".*"` rule to handle all remaining
-types; no match reports an error before any upload starts. Image MIME types are
-detected from the file contents and other types from the filename extension.
-A backend explicitly selected with a prefix argument overrides these rules.
-Each name is tried once. Transport failures, timeouts, HTTP errors, rejected
-uploads, malformed JSON and invalid URLs automatically advance to the next
-backend. The first valid URL finishes the upload. If every backend fails,
-the error message includes each backend's reason. Cancellation stops the
-whole upload. Failed requests are released before continuing, and temporary
-clipboard files are retained until the whole upload finishes. A prefix
-argument chooses only the selected backend.
-
-All built-in services support anonymous uploads and use the same
-`zr-erc-upload-expiry-hours` setting, which defaults to 1. The requested lifetime
-is rounded up to the shortest supported duration. For example, 8 hours becomes
-12 on Litterbox and tmp0, 24 on TempFile, and the fixed 24 on Beacon. A service
-whose maximum lifetime is too short fails without uploading, allowing fallback.
-
-| Backend | API limit per file/request | Retention | Shared link |
-| --- | --- | --- | --- |
-| `litterbox` | — | 1, 12, 24 or 72 hours | Direct file |
-| [`beacon`](https://beacon.host/file-upload-api) | 4 MB per anonymous request | 24 hours | Direct file |
-| [`tempfile`](https://tempfile.org/api) | 100 MB per file | 1, 6, 24 or 48 hours | Direct image or GET download |
-| [`tmp0`](https://tmp0.cc/blog/the-api-written-down) | 2 GB per file | Images: up to 30 days; other GET links: up to 7 days | Direct image or signed GET download |
-
-Beacon uses the single-request `/v1/upload` API. TempFile uses `files[0].id`
-to build `https://tempfile.org/{id}/preview`; tmp0 uses `fileId` to build
-`https://tmp0.cc/api/file/{id}/preview` for supported images. TempFile uses
-`https://tempfile.org/{id}/download` for other files. tmp0 uploads other files,
-then calls `/api/v1/signed/generate` to obtain a GET URL returning the file itself.
-Its signature has no IP binding or one-time-use limit, and lasts for the requested
-`zr-erc-upload-expiry-hours`, at most 168 hours. Longer lifetimes fail before
-uploading, allowing fallback. Cancellation covers both requests.
-API endpoints and form fields are handled by the built-in functions without
-per-service configuration options.
-tmp0 may remove image metadata during upload without re-encoding the image.
-Its direct image URL preserves pixels and dimensions, but the stored bytes may
-differ from the original file.
-
-`zr-erc-upload-backends` is an alist of names and upload functions. To add one:
-
-```elisp
-(add-to-list 'zr-erc-upload-backends '(my-host . my-upload-function))
-(setq zr-erc-upload-backend-rules '((".*" my-host litterbox)))
-```
-
-An upload function receives a local filename and a callback, runs in the
-originating ERC buffer, and returns a function that cancels and releases its
-resources. It calls the callback with `(URL nil)` on success or
-`(nil ERROR-STRING)` on failure; synchronous callbacks are also supported.
-Successful URLs must use HTTP or HTTPS and accept GET to return the file content,
-without an intermediate page. Tests exercise multipart uploads,
-fallback and cancellation against a local HTTP server without contacting
-public services:
+The directory and link formatter can be buffer-local in each conversation.
+Multiline compose editors use the originating conversation's settings.
+`zr-erc-media-link-format` can transform the full path before insertion, as
+shown below. WebDAV uses its existing authentication and listing cache;
+configure `auth-source` or browse the directory first to establish credentials.
 
 ```sh
-make test TEST_FILE=erc/test/zr-erc-upload-test.el
-make check-parens byte-compile FILE=erc/zr-erc-upload.el
+make test TEST_FILE=erc/test/zr-erc-media-test.el
+make check-parens byte-compile FILE=erc/zr-erc-media.el
+```
+
+## Media uploads and link formatting
+
+The same `erc-zr-media-mode` enables clipboard uploads through the independent
+[`zr-upload`](../README.md#文件上传) library. In a connected channel or query,
+`M-x yank-media` uploads a clipboard image or local files copied from a file
+manager, then appends each formatted link to the draft, adding a space when
+needed. Supported file selections include `text/uri-list` and GNOME, KDE and
+MATE copied files. A clipboard cut uploads a copy and leaves the source intact.
+`M-x zr-erc-media-upload-file` selects a local file directly and works without
+enabling the module. With a prefix argument, select only one upload backend.
+
+`zr-erc-media-link-format` defaults to nil, preserving uploaded URLs and
+selected file paths unchanged. A function receives the URL or full path and
+the original filename, including its directory and any TRAMP prefix, and
+returns the text to insert. It can convert remote paths to public URLs or
+format links, for example:
+
+```elisp
+(setq zr-erc-media-link-format
+      (lambda (url file)
+        (format "[%s](%s)" (file-name-nondirectory file) url)))
+```
+
+A list supplies ordinary `format` arguments:
+
+```elisp
+(setq zr-erc-media-link-format '("[](%s)" url))
+```
+
+The first element is the control string. In the remaining arguments, `url`
+stands for the uploaded URL or selected full path, and `file` stands for the
+original full filename. Other arguments pass through literally, without
+being evaluated. Standard `format` directives, including `%s`, `%d`, `%%`
+and positional arguments, work as usual. The result must be a nonempty single
+line. `zr-erc-media-format-link` also exposes this formatting as a function.
+
+Set `zr-erc-media-auto-send` to non-nil to send uploaded links as literal chat
+messages through ERC's normal pipeline, preserving draft input. Selected file
+paths stay in the draft. Compose editors also keep uploaded links in their
+draft. If the connection or conversation target changes
+while uploading, the URL is reported instead of being inserted or sent.
+
+```elisp
+(require 'zr-erc-media)
+(erc-zr-media-mode 1)
+(setq zr-upload-backend-rules
+      '(("\\`image/" litterbox tempfile tmp0 beacon)
+        ("\\`application/pdf\\'" tempfile beacon litterbox tmp0)
+        (".*" litterbox tempfile tmp0 beacon)))
+(setq zr-upload-expiry-hours 24)
+(setq zr-upload-http-options '(:timeout 120 :proxy "http://127.0.0.1:7890"))
+(setq zr-erc-media-auto-send t) ; Optional: send uploaded links directly.
+```
+
+All settings support buffer-local values in the originating conversation.
+The upload library captures backend functions, retention and HTTP options;
+ERC captures the formatter and auto-send setting. Multiline compose editors
+use their source conversation's settings. `M-x zr-erc-media-cancel` cancels
+uploads belonging to the current input buffer. Closing that buffer or disabling
+the module also cancels them. Owned clipboard images and HTTP resources are
+released on completion, cancellation and failure.
+
+```sh
+make test TEST_FILE='erc/test/zr-erc-media-test.el erc/test/zr-erc-media-upload-test.el'
+make check-parens byte-compile FILE=erc/zr-erc-media.el
 ```
 
 ## Link rules, files and downloads

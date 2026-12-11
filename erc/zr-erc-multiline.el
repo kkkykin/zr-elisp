@@ -79,14 +79,14 @@ without exporting or sending it."
   :group 'zr-erc-multiline)
 
 (declare-function zr-erc-completion-at-point "zr-erc-completion")
-(declare-function zr-erc-upload--install "zr-erc-upload")
-(declare-function zr-erc-upload--uninstall "zr-erc-upload")
+(declare-function zr-erc-media--install "zr-erc-media")
+(declare-function zr-erc-media--uninstall "zr-erc-media")
 (declare-function pcomplete-erc-nicks "erc-pcomplete" (&optional postfix ignore-self))
 (declare-function pcomplete-erc-channels "erc-pcomplete")
 (declare-function pcomplete-erc-commands "erc-pcomplete")
 (declare-function markdown-ts-mode "markdown-ts-mode")
 (declare-function treesit-ready-p "treesit" (language &optional quiet))
-(defvar zr-erc-upload--jobs)
+(defvar zr-erc-media--jobs)
 
 (defun zr-erc-multiline-compose-complete ()
   "Complete ordinary nicknames and channels from the draft's conversation."
@@ -115,12 +115,12 @@ without exporting or sending it."
       (with-current-buffer source
         (when (eq zr-erc-multiline--compose-buffer buffer)
           (setq zr-erc-multiline--compose-buffer nil)))))
-  (zr-erc-upload--uninstall))
+  (zr-erc-media--uninstall))
 
 (defun zr-erc-multiline--compose-init (context)
   "Initialize the current editor for CONTEXT after selecting its major mode."
   (require 'zr-erc-completion)
-  (require 'zr-erc-upload)
+  (require 'zr-erc-media)
   (require 'erc-pcomplete)
   (setq-local zr-erc-multiline--compose-context context
               zr-erc-input-source (zr-erc-multiline--compose-source context)
@@ -131,16 +131,16 @@ without exporting or sending it."
   (add-hook 'completion-at-point-functions #'zr-erc-completion-at-point -90 t)
   (add-hook 'completion-at-point-functions #'zr-erc-multiline-compose-complete -80 t)
   (add-hook 'kill-buffer-hook #'zr-erc-multiline--compose-killed nil t)
-  (zr-erc-upload--install))
+  (zr-erc-media--install))
 
 (defun zr-erc-multiline--compose-set-mode (mode)
   "Select major MODE in the current editor while preserving its association."
   (unless zr-erc-multiline--compose-context
     (user-error "Open an ERC draft with M-RET first"))
-  (when (bound-and-true-p zr-erc-upload--jobs)
+  (when (bound-and-true-p zr-erc-media--jobs)
     (user-error "Wait for pending uploads or cancel them before changing method"))
   (let ((context zr-erc-multiline--compose-context))
-    (zr-erc-upload--uninstall)
+    (zr-erc-media--uninstall)
     (unwind-protect (funcall mode)
       (zr-erc-multiline--compose-init context))))
 
@@ -239,7 +239,7 @@ returns the draft to ERC for review and normal RET submission."
 Keep the editor open if the conversation changed or its input was edited
 independently.  Pending uploads must finish or be cancelled first."
   (interactive)
-  (when (bound-and-true-p zr-erc-upload--jobs)
+  (when (bound-and-true-p zr-erc-media--jobs)
     (user-error "Wait for pending uploads or cancel them before finishing"))
   (let* ((source (zr-erc-multiline--compose-check))
          (context zr-erc-multiline--compose-context)

@@ -6,7 +6,7 @@
 (require 'zr-erc-multiline)
 (require 'zr-erc-reply)
 (require 'erc-fill)
-(require 'zr-erc-upload)
+(require 'zr-erc-media)
 (require 'zr-erc-completion)
 (require 'treesit)
 (require 'org)
@@ -627,10 +627,12 @@
         (zr-erc-multiline-test--with-server
           (let ((source (current-buffer)) callback backend-buffer editor job)
             (erc-zr-multiline-mode 1)
-            (setq-local zr-erc-upload-auto-send t
-                        zr-erc-upload-link-format "[%f](%u)"
-                        zr-erc-upload-backend-rules '((".*" custom))
-                        zr-erc-upload-backends
+            (setq-local zr-erc-media-auto-send t
+                        zr-erc-media-link-format
+                        (lambda (url file)
+                          (format "[%s](%s)" (file-name-nondirectory file) url))
+                        zr-upload-backend-rules '((".*" custom))
+                        zr-upload-backends
                         `((custom . ,(lambda (_file done)
                                        (setq callback done backend-buffer (current-buffer))
                                        #'ignore))))
@@ -638,12 +640,12 @@
             (save-window-excursion
               (save-current-buffer (setq editor (zr-erc-multiline-edit)))
               (with-current-buffer editor
-                (should zr-erc-upload--yank-state)
+                (should zr-erc-media--yank-state)
                 (erase-buffer) (insert "before after")
                 (goto-char 8)
-                (setq job (zr-erc-upload-file file))
-                (should (eq (zr-erc-upload--job-conversation job) source))
-                (should-not (zr-erc-upload--job-auto-send job))
+                (setq job (zr-erc-media-upload-file file))
+                (should (eq (zr-erc-media--job-conversation job) source))
+                (should-not (zr-erc-media--job-auto-send job))
                 (should-error (zr-erc-multiline-compose-finish) :type 'user-error)
                 (should-error (zr-erc-multiline-compose-org) :type 'user-error)
                 (goto-char (point-max)) (insert " tail"))
@@ -653,8 +655,8 @@
                 (should (equal (buffer-string)
                                (format "before [%s](https://example.test/file) after tail"
                                        (file-name-nondirectory file))))
-                (should-not zr-erc-upload--jobs)
-                (should-not (marker-buffer (zr-erc-upload--job-position job)))
+                (should-not zr-erc-media--jobs)
+                (should-not (marker-buffer (zr-erc-media--job-position job)))
                 (zr-erc-multiline-compose-cancel)))
             (should (equal (erc-user-input) "original"))
             (should-not erc-server-flood-queue)
@@ -667,8 +669,8 @@
         (zr-erc-multiline-test--with-server
           (let (callback editor job cancelled)
             (erc-zr-multiline-mode 1)
-            (setq-local zr-erc-upload-backend-rules '((".*" custom))
-                        zr-erc-upload-backends
+            (setq-local zr-upload-backend-rules '((".*" custom))
+                        zr-upload-backends
                         `((custom . ,(lambda (_file done)
                                        (setq callback done)
                                        (lambda () (setq cancelled t))))))
@@ -676,10 +678,10 @@
             (save-window-excursion
               (save-current-buffer (setq editor (zr-erc-multiline-edit)))
               (with-current-buffer editor
-                (setq job (zr-erc-upload-file file))
+                (setq job (zr-erc-media-upload-file file))
                 (zr-erc-multiline-compose-cancel)))
             (should cancelled)
-            (should (zr-erc-upload--job-done job))
+            (should (zr-erc-media--job-done job))
             (funcall callback "https://example.test/late" nil)
             (should (equal (erc-user-input) "original"))
             (should-not erc-server-flood-queue)
@@ -712,8 +714,8 @@
               (erc-zr-multiline-mode 1)
               (setq-local zr-erc-completion-rules '((:source sender))
                           zr-erc-multiline-compose-method #'zr-erc-multiline-compose-markdown
-                          zr-erc-upload-backend-rules '((".*" custom))
-                          zr-erc-upload-backends
+                          zr-upload-backend-rules '((".*" custom))
+                          zr-upload-backends
                           `((custom . ,(lambda (_file done)
                                          (funcall done "https://example.test/file" nil)
                                          #'ignore))))
@@ -731,12 +733,12 @@
                   (should (eq major-mode 'markdown-ts-mode))
                   (should (eq zr-erc-input-source source))
                   (should zr-erc-multiline-compose-mode)
-                  (should zr-erc-upload--yank-state)
+                  (should zr-erc-media--yank-state)
                   (goto-char (point-max))
                   (call-interactively (key-binding (kbd "C-M-i")))
                   (should (equal (buffer-string) "# Title\n\n@Alice"))
                   (insert "\n")
-                  (zr-erc-upload-file file)
+                  (zr-erc-media-upload-file file)
                   (should (string-suffix-p "\nhttps://example.test/file" (buffer-string)))
                   (font-lock-ensure)
                   (zr-erc-multiline-compose-finish)))
@@ -836,9 +838,9 @@
                                          (treesit-ready-p '(markdown markdown-inline) t))
                                     #'zr-erc-multiline-compose-markdown
                                   #'zr-erc-multiline-compose-org)
-                                zr-erc-upload-auto-send t
-                                zr-erc-upload-backend-rules '((".*" custom))
-                                zr-erc-upload-backends
+                                zr-erc-media-auto-send t
+                                zr-upload-backend-rules '((".*" custom))
+                                zr-upload-backends
                                 `((custom . ,(lambda (_file done)
                                                (funcall done "https://example.test/compose" nil)
                                                #'ignore))))
@@ -848,7 +850,7 @@
                     (goto-char (point-max))
                     (call-interactively (key-binding (kbd "C-M-i")))
                     (should (string-suffix-p "\nml-alice" (buffer-string)))
-                    (insert "\n") (zr-erc-upload-file file)
+                    (insert "\n") (zr-erc-media-upload-file file)
                     (goto-char (point-max)) (insert "\ncompose-live-end\n")
                     (zr-erc-multiline-compose-finish))
                   (with-current-buffer b (erc-send-current-line))

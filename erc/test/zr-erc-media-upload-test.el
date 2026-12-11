@@ -1,23 +1,23 @@
-;;; zr-erc-upload-test.el --- Tests for ERC uploads -*- lexical-binding: t; -*-
+;;; zr-erc-media-upload-test.el --- Tests for ERC uploads -*- lexical-binding: t; -*-
 
 ;;; Code:
 
 (require 'ert)
 (require 'cl-lib)
 (eval-and-compile
-  (load (expand-file-name "../zr-erc-upload.el"
+  (load (expand-file-name "../zr-erc-media.el"
                           (file-name-directory
                            (or load-file-name
                                (bound-and-true-p byte-compile-current-file)
                                buffer-file-name)))
         nil 'nomessage))
 
-(defconst zr-erc-upload-test--image-bytes
+(defconst zr-erc-media-upload-test--image-bytes
   (base64-decode-string
    "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAADZSiLoAAAAGUlEQVR4nGPQWHAHghgCFtyBIIaKBXcgCADkZhAtDLUN4QAAAABJRU5ErkJggg==")
   "A valid PNG used for binary uploads and image type detection.")
 
-(defmacro zr-erc-upload-test--conversation (&rest body)
+(defmacro zr-erc-media-upload-test--conversation (&rest body)
   "Run BODY in a connected conversation without contacting an IRC server."
   (declare (indent 0) (debug t))
   (let ((buffer (make-symbol "conversation")))
@@ -32,28 +32,28 @@
                ,@body))
          (when (buffer-live-p ,buffer) (kill-buffer ,buffer))))))
 
-(defun zr-erc-upload-test--read (file)
+(defun zr-erc-media-upload-test--read (file)
   "Read FILE as bytes."
   (with-temp-buffer
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file)
     (buffer-string)))
 
-(defun zr-erc-upload-test--wait (predicate)
+(defun zr-erc-media-upload-test--wait (predicate)
   "Wait up to five seconds for PREDICATE."
   (let ((deadline (+ (float-time) 5)))
     (while (and (not (funcall predicate)) (< (float-time) deadline))
       (accept-process-output nil 0.02))
     (should (funcall predicate))))
 
-(defun zr-erc-upload-test--buffers ()
+(defun zr-erc-media-upload-test--buffers ()
   "Return buffers owned by the curl backend."
   (cl-remove-if-not (lambda (buffer)
                       (string-match-p "\\` \\*zr-http-\\(?:body\\|errors\\)"
                                       (buffer-name buffer)))
                     (buffer-list)))
 
-(defmacro zr-erc-upload-test--endpoint (url &rest body)
+(defmacro zr-erc-media-upload-test--endpoint (url &rest body)
   "Run BODY redirecting HTTP requests to the local test URL.
 URL may be a function mapping each original URL to a local endpoint."
   (declare (indent 1) (debug t))
@@ -69,7 +69,7 @@ URL may be a function mapping each original URL to a local endpoint."
                            args))))
          ,@body))))
 
-(defun zr-erc-upload-test--server (function)
+(defun zr-erc-media-upload-test--server (function)
   "Call FUNCTION with a local HTTP endpoint and a request-list getter."
   (let (server clients requests)
     (unwind-protect
@@ -123,35 +123,51 @@ URL may be a function mapping each original URL to a local endpoint."
         (when (and process (process-live-p process))
           (delete-process process))))))
 
-(ert-deftest zr-erc-upload-link-formats ()
+(ert-deftest zr-erc-media-link-formats ()
   (let ((url "https://example.test/a?x=1&y=2") (file "/tmp/猫.png"))
-    (should (equal (zr-erc-upload--message url file "[%f](%u) %%")
-                   "[猫.png](https://example.test/a?x=1&y=2) %"))
-    (should (equal (zr-erc-upload--message
+    (should (equal (zr-erc-media-format-link url file) url))
+    (should (equal (zr-erc-media-format-link url file '("[](%s)" url))
+                   "[](https://example.test/a?x=1&y=2)"))
+    (should (equal (zr-erc-media-format-link url file '("[%s](%s) %% %d" file url 42))
+                   "[/tmp/猫.png](https://example.test/a?x=1&y=2) % 42"))
+    (should (equal (zr-erc-media-format-link url file '("%2$s (%1$s)" file url))
+                   "https://example.test/a?x=1&y=2 (/tmp/猫.png)"))
+    (should (equal (zr-erc-media-format-link url file '("%s" label)) "label"))
+    (should (equal (zr-erc-media-format-link url file '("%S" (error "Do not evaluate")))
+                   "(error \"Do not evaluate\")"))
+    (should (equal (zr-erc-media-format-link
                     url file (lambda (link name) (concat name ": " link)))
                    (concat file ": " url)))
-    (dolist (bad '(nil "" "Error" "https://" "https:///file"
-                  "https://?file" "https://#file" "file:///tmp/a"
+    (let ((zr-erc-media-link-format '("[](%s)" url)))
+      (should (equal (zr-erc-media-format-link url file) (format "[](%s)" url)))
+      (should (equal (zr-erc-media-format-link url file nil) url)))
+    (let ((remote "/webdavs:alice@example.org:/dav/猫 (1) %?#.png"))
+      (should (equal (zr-erc-media-format-link remote remote) remote)))
+    (dolist (bad '(nil 42 "" " \t " "https://example.test/a\0"
                   "https://example.test/a\nJOIN #other"))
-      (should-error (zr-erc-upload--message bad file "%u")))
-    (dolist (bad '("" " \t " "%u\nother" "%u\r" "%u\0" "%z"))
-      (should-error (zr-erc-upload--message url file bad)))))
+      (should-error (zr-erc-media-format-link bad file)))
+    (dolist (bad '(t "[](%s)" (42 url) ("") (" \t ")
+                  ("%s\nother" url) ("%s\r" url) ("%s\0" url) ("%z" url)))
+      (should-error (zr-erc-media-format-link url file bad)))
+    (dolist (bad '(nil 42 "" " \t " "link\nother" "link\r" "link\0"))
+      (should-error (zr-erc-media-format-link url file (lambda (_url _file) bad))))))
 
-(ert-deftest zr-erc-upload-inserts-in-origin-input ()
+(ert-deftest zr-erc-media-inserts-in-origin-input ()
   (let ((file (make-temp-file "erc-upload-source-")) callback sent)
     (unwind-protect
-        (zr-erc-upload-test--conversation
+        (zr-erc-media-upload-test--conversation
           (insert "history\n")
           (erc-display-prompt nil nil "ERC> ")
           (insert "draft")
-          (let* ((zr-erc-upload-backend-rules '((".*" custom)))
-                 (zr-erc-upload-backends
+          (let* ((zr-upload-backend-rules '((".*" custom)))
+                 (zr-upload-backends
                   `((custom . ,(lambda (_path done)
                                  (setq callback done)
                                  #'ignore))))
-                 (job (zr-erc-upload-file file)))
+                 (job (zr-erc-media-upload-file file)))
             ;; Use the latest draft but the setting from upload startup.
-            (setq-local zr-erc-upload-auto-send t)
+            (setq-local zr-erc-media-auto-send t
+                        zr-erc-media-link-format '("changed:%s" url))
             (insert " more")
             (goto-char 4)
             (setq buffer-read-only t)
@@ -168,32 +184,34 @@ URL may be a function mapping each original URL to a local endpoint."
             (should (equal (buffer-substring-no-properties (point-min) erc-input-marker)
                            "history\nERC> "))
             (should buffer-read-only)
-            (should (zr-erc-upload--job-done job))
-            (should-not zr-erc-upload--jobs)
+            (should (zr-erc-media--job-done job))
+            (should-not zr-erc-media--jobs)
             (should (file-exists-p file))))
       (delete-file file))))
 
-(ert-deftest zr-erc-upload-auto-send-origin-and-draft ()
+(ert-deftest zr-erc-media-auto-send-origin-and-draft ()
   (let ((file (make-temp-file "erc-upload-source-")) callback origin sent
         (cancellations 0))
     (unwind-protect
-        (zr-erc-upload-test--conversation
+        (zr-erc-media-upload-test--conversation
           (setq origin (current-buffer))
           (insert "draft text")
           (goto-char 4)
           (setq buffer-read-only t)
-          (setq-local zr-erc-upload-auto-send t)
-          (let* ((zr-erc-upload-backend-rules '((".*" custom)))
-                 (zr-erc-upload-link-format "/say %f %u")
-                 (zr-erc-upload-backends
+          (setq-local zr-erc-media-auto-send t)
+          (let* ((zr-upload-backend-rules '((".*" custom)))
+                 (zr-erc-media-link-format
+                  (lambda (url file)
+                    (format "/say %s %s" (file-name-nondirectory file) url)))
+                 (zr-upload-backends
                   `((custom . ,(lambda (path done)
                                  (should (eq (current-buffer) origin))
                                  (should (equal path file))
                                  (setq callback done)
                                  (lambda () (cl-incf cancellations))))))
-                 (job (zr-erc-upload-file file)))
-            (setq zr-erc-upload-link-format "changed")
-            (setq-local zr-erc-upload-auto-send nil)
+                 (job (zr-erc-media-upload-file file)))
+            (setq zr-erc-media-link-format '("changed:%s" url))
+            (setq-local zr-erc-media-auto-send nil)
             (cl-letf (((symbol-function 'erc-send-input)
                        (lambda (text &rest _)
                          (should (eq (current-buffer) origin))
@@ -208,47 +226,63 @@ URL may be a function mapping each original URL to a local endpoint."
             (should (= (point) 4))
             (should (equal (buffer-string) "draft text"))
             (should buffer-read-only)
-            (should (zr-erc-upload--job-done job))
-            (should-not zr-erc-upload--jobs)
-            (should-not (memq #'zr-erc-upload-cancel kill-buffer-hook))
+            (should (zr-erc-media--job-done job))
+            (should-not zr-erc-media--jobs)
+            (should-not (memq #'zr-erc-media-cancel kill-buffer-hook))
             (should (= cancellations 1))
             (should (file-exists-p file))))
       (delete-file file))))
 
-(ert-deftest zr-erc-upload-synchronous-and-startup-failures ()
-  (zr-erc-upload-test--conversation
+(ert-deftest zr-erc-media-synchronous-and-startup-failures ()
+  (zr-erc-media-upload-test--conversation
     (let ((cancellations 0) sent
-          (zr-erc-upload-backend-rules '((".*" custom))))
+          (zr-upload-backend-rules '((".*" custom))))
       (cl-letf (((symbol-function 'erc-send-input)
                  (lambda (text &rest _) (push text sent) t)))
         (let* ((file (make-temp-file "erc-upload-owned-"))
-               (zr-erc-upload-backends
+               (zr-upload-backends
                 `((custom . ,(lambda (_file done)
                                (funcall done "https://example.test/a" nil)
                                (lambda () (cl-incf cancellations)))))))
-          (zr-erc-upload--start file nil t)
+          (zr-erc-media--start-upload file nil t)
           (should-not (file-exists-p file))
           (should (= cancellations 1))
           (should-not sent)
           (should (equal (erc-user-input) "https://example.test/a")))))
     (dolist (backend '(missing failure))
       (let ((file (make-temp-file "erc-upload-owned-"))
-            (zr-erc-upload-backend-rules (list (cons ".*" (list backend))))
-            (zr-erc-upload-backends '((failure . (lambda (&rest _) (error "Start failed"))))))
+            (zr-upload-backend-rules (list (cons ".*" (list backend))))
+            (zr-upload-backends '((failure . (lambda (&rest _) (error "Start failed"))))))
         (if (eq backend 'missing)
-            (should-error (zr-erc-upload--start file nil t))
-          (should (zr-erc-upload--job-done (zr-erc-upload--start file nil t))))
+            (should-error (zr-erc-media--start-upload file nil t))
+          (should (zr-erc-media--job-done (zr-erc-media--start-upload file nil t))))
         (should-not (file-exists-p file))
-        (should-not zr-erc-upload--jobs)))))
+        (should-not zr-erc-media--jobs)))))
 
-(ert-deftest zr-erc-upload-fallback-preserves-origin-file-and-settings ()
-  (zr-erc-upload-test--conversation
+(ert-deftest zr-erc-media-buffer-close-during-backend-start-cancels-upload ()
+  (zr-erc-media-upload-test--conversation
+    (let* ((file (make-temp-file "erc-media-owned-"))
+           (cancellations 0) done
+           (zr-upload-backends
+            `((custom . ,(lambda (_file callback)
+                           (setq done callback)
+                           (kill-buffer (current-buffer))
+                           (lambda () (cl-incf cancellations))))))
+           (job (zr-erc-media--start-upload file 'custom t)))
+      (funcall done "https://example.test/stale" nil)
+      (should (zr-erc-media--job-done job))
+      (should (zr-upload-job-done (zr-erc-media--job-upload job)))
+      (should (= cancellations 1))
+      (should-not (file-exists-p file)))))
+
+(ert-deftest zr-erc-media-fallback-preserves-origin-file-and-settings ()
+  (zr-erc-media-upload-test--conversation
     (let* ((origin (current-buffer))
            (file (make-temp-file "erc-upload-owned-")) first second calls cancellations
-           (zr-erc-upload-backend-rules '((".*" first second unused)))
-           (zr-erc-upload-expiry-hours 6)
-           (zr-erc-upload-http-options '(:timeout 10))
-           (zr-erc-upload-backends
+           (zr-upload-backend-rules '((".*" first second unused)))
+           (zr-upload-expiry-hours 6)
+           (zr-upload-http-options '(:timeout 10))
+           (zr-upload-backends
             `((first . ,(lambda (_path done)
                           (push 'first calls)
                           (setq first done)
@@ -260,35 +294,35 @@ URL may be a function mapping each original URL to a local endpoint."
                            (should (equal path file))
                            (should (file-exists-p file))
                            (should (equal cancellations '(first)))
-                           (should (= zr-erc-upload-expiry-hours 6))
-                           (should (equal zr-erc-upload-http-options '(:timeout 10)))
+                           (should (= zr-upload-expiry-hours 6))
+                           (should (equal zr-upload-http-options '(:timeout 10)))
                            (push 'second calls)
                            (setq second done)
                            (lambda () (push 'second cancellations))))
               (unused . ,(lambda (&rest _) (push 'unused calls))))))
-      (let ((job (zr-erc-upload--start file nil t)))
-        (setq zr-erc-upload-backend-rules '((".*" unused))
-              zr-erc-upload-backends nil
-              zr-erc-upload-expiry-hours 48
-              zr-erc-upload-http-options '(:timeout 90))
+      (let ((job (zr-erc-media--start-upload file nil t)))
+        (setq zr-upload-backend-rules '((".*" unused))
+              zr-upload-backends nil
+              zr-upload-expiry-hours 48
+              zr-upload-http-options '(:timeout 90))
         (with-temp-buffer (funcall first nil "Network failed"))
         (should (equal calls '(second first)))
-        (should-not (zr-erc-upload--job-done job))
+        (should-not (zr-erc-media--job-done job))
         (funcall first "https://example.test/stale" nil)
         (should (equal (erc-user-input) ""))
         (with-temp-buffer (funcall second "https://example.test/backup" nil))
         (should (equal (erc-user-input) "https://example.test/backup"))
         (should (equal cancellations '(second first)))
-        (should (zr-erc-upload--job-done job))
+        (should (zr-erc-media--job-done job))
         (should-not (file-exists-p file))
-        (should-not zr-erc-upload--jobs)))))
+        (should-not zr-erc-media--jobs)))))
 
-(ert-deftest zr-erc-upload-synchronous-fallback-keeps-current-cancellation ()
+(ert-deftest zr-erc-media-synchronous-fallback-keeps-current-cancellation ()
   (dolist (finish '(success cancel))
-    (zr-erc-upload-test--conversation
+    (zr-erc-media-upload-test--conversation
       (let* ((file (make-temp-file "erc-upload-owned-")) first second calls cancellations
-             (zr-erc-upload-backend-rules '((".*" first first second unused)))
-             (zr-erc-upload-backends
+             (zr-upload-backend-rules '((".*" first first second unused)))
+             (zr-upload-backends
               `((first . ,(lambda (_file done)
                             (push 'first calls)
                             (setq first done)
@@ -301,96 +335,96 @@ URL may be a function mapping each original URL to a local endpoint."
                                (push 'second cancellations)
                                (funcall done nil "Cancelled"))))
                 (unused . ,(lambda (&rest _) (push 'unused calls))))))
-        (let ((job (zr-erc-upload--start file nil t)))
+        (let ((job (zr-erc-media--start-upload file nil t)))
           (should (equal calls '(second first)))
           (should (equal cancellations '(first)))
           (should (file-exists-p file))
           (funcall first "https://example.test/stale" nil)
           (if (eq finish 'success)
               (funcall second "https://example.test/backup" nil)
-            (zr-erc-upload-cancel)
+            (zr-erc-media-cancel)
             (funcall second nil "Late failure"))
-          (zr-erc-upload-cancel)
+          (zr-erc-media-cancel)
           (should (equal (erc-user-input)
                          (if (eq finish 'success) "https://example.test/backup" "")))
           (should (equal calls '(second first)))
           (should (equal cancellations '(second first)))
-          (should (zr-erc-upload--job-done job))
+          (should (zr-erc-media--job-done job))
           (should-not (file-exists-p file))
-          (should-not zr-erc-upload--jobs))))))
+          (should-not zr-erc-media--jobs))))))
 
-(ert-deftest zr-erc-upload-all-failures-are-reported ()
-  (zr-erc-upload-test--conversation
+(ert-deftest zr-erc-media-all-failures-are-reported ()
+  (zr-erc-media-upload-test--conversation
     (let* ((file (make-temp-file "erc-upload-owned-")) messages
-           (zr-erc-upload-backend-rules '((".*" first second third)))
-           (zr-erc-upload-backends
+           (zr-upload-backend-rules '((".*" first second third)))
+           (zr-upload-backends
             '((first . (lambda (_file done) (funcall done nil "Timeout") #'ignore))
               (second . (lambda (&rest _) (error "Startup failed")))
               (third . (lambda (_file done) (funcall done nil "Quota exceeded") #'ignore)))))
       (cl-letf (((symbol-function 'message)
                  (lambda (format &rest args) (push (apply #'format format args) messages))))
-        (should (zr-erc-upload--job-done (zr-erc-upload--start file nil t))))
+        (should (zr-erc-media--job-done (zr-erc-media--start-upload file nil t))))
       (should (equal (car messages)
-                     "ERC upload failed: first: Timeout; second: Startup failed; third: Quota exceeded"))
+                     "ERC media failed: first: Timeout; second: Startup failed; third: Quota exceeded"))
       (should (equal (erc-user-input) ""))
       (should-not (file-exists-p file))
-      (should-not zr-erc-upload--jobs))))
+      (should-not zr-erc-media--jobs))))
 
-(ert-deftest zr-erc-upload-explicit-backend-and-invalid-configuration ()
-  (zr-erc-upload-test--conversation
-    (let* ((zr-erc-upload-backend-rules nil) calls
-          (zr-erc-upload-backends
+(ert-deftest zr-erc-media-explicit-backend-and-invalid-configuration ()
+  (zr-erc-media-upload-test--conversation
+    (let* ((zr-upload-backend-rules nil) calls
+          (zr-upload-backends
            `((chosen . ,(lambda (_file done)
                           (push 'chosen calls)
                           (funcall done "https://example.test/chosen" nil)
                           #'ignore))
              (unused . ,(lambda (&rest _) (push 'unused calls))))))
-      (zr-erc-upload--start (make-temp-file "erc-upload-owned-") 'chosen t)
+      (zr-erc-media--start-upload (make-temp-file "erc-upload-owned-") 'chosen t)
       (should (equal calls '(chosen)))
       (should (equal (erc-user-input) "https://example.test/chosen")))
     (dolist (order '(nil litterbox (missing) (litterbox . beacon)))
-      (let ((zr-erc-upload-backend-rules (list (cons ".*" order)))
+      (let ((zr-upload-backend-rules (list (cons ".*" order)))
             (file (make-temp-file "erc-upload-owned-")))
-        (should-error (zr-erc-upload--start file nil t) :type 'user-error)
+        (should-error (zr-erc-media--start-upload file nil t) :type 'user-error)
         (should-not (file-exists-p file))))
     (dolist (hours '(0 -1 "24"))
-      (let ((zr-erc-upload-expiry-hours hours)
+      (let ((zr-upload-expiry-hours hours)
             (file (make-temp-file "erc-upload-owned-")))
-        (should-error (zr-erc-upload--start file nil t) :type 'user-error)
+        (should-error (zr-erc-media--start-upload file nil t) :type 'user-error)
         (should-not (file-exists-p file))))
-    (should-not zr-erc-upload--jobs)))
+    (should-not zr-erc-media--jobs)))
 
-(ert-deftest zr-erc-upload-unmatched-rule-stops-before-upload ()
+(ert-deftest zr-erc-media-unmatched-rule-stops-before-upload ()
   (dolist (rules '(nil (("\\`image/" litterbox))))
-    (zr-erc-upload-test--conversation
+    (zr-erc-media-upload-test--conversation
       (let ((file (make-temp-file "erc-upload-owned-" nil ".txt")) contacted
-            (zr-erc-upload-backend-rules rules))
+            (zr-upload-backend-rules rules))
         (write-region "ordinary text" nil file nil 'silent)
         (cl-letf (((symbol-function 'zr-http-request)
                    (lambda (&rest _) (setq contacted t) (error "Unexpected HTTP request"))))
-          (let ((err (should-error (zr-erc-upload--start file nil t) :type 'user-error)))
+          (let ((err (should-error (zr-erc-media--start-upload file nil t) :type 'user-error)))
             (should (equal (error-message-string err)
                            "No upload backend rule matches MIME type: text/plain"))))
         (should-not contacted)
         (should-not (file-exists-p file))
-        (should-not zr-erc-upload--jobs)))))
+        (should-not zr-erc-media--jobs)))))
 
-(ert-deftest zr-erc-upload-mime-rules-select-fallback-orders ()
+(ert-deftest zr-erc-media-mime-rules-select-fallback-orders ()
   (pcase-dolist
       (`(,suffix ,bytes ,expected ,override)
-       `((".unknown" ,zr-erc-upload-test--image-bytes (image-failure images) nil)
+       `((".unknown" ,zr-erc-media-upload-test--image-bytes (image-failure images) nil)
          (".pdf" "%PDF-1.7\n" (pdf) nil)
          (".zip" "PK archive data" (archive) nil)
          (".unknown" "ordinary data" (general) nil)
-         (".png" ,zr-erc-upload-test--image-bytes (general) general)))
-    (zr-erc-upload-test--conversation
+         (".png" ,zr-erc-media-upload-test--image-bytes (general) general)))
+    (zr-erc-media-upload-test--conversation
       (let* ((file (make-temp-file "erc-upload-rules-" nil suffix)) calls
-             (zr-erc-upload-backend-rules
+             (zr-upload-backend-rules
               '(("\\`image/" image-failure images)
                 ("\\`application/pdf\\'" pdf)
                 ("\\`application/zip\\'" archive)
                 (".*" general)))
-             (zr-erc-upload-backends
+             (zr-upload-backends
               (mapcar (lambda (name)
                         (cons name
                               (lambda (_file done)
@@ -402,18 +436,18 @@ URL may be a function mapping each original URL to a local endpoint."
                       '(image-failure images pdf archive general))))
         (let ((coding-system-for-write 'no-conversion))
           (write-region bytes nil file nil 'silent))
-        (zr-erc-upload--start file override t)
+        (zr-erc-media--start-upload file override t)
         (should (equal (reverse calls) expected))
         (should (equal (erc-user-input) (format "https://example.test/%s" (car (last expected)))))
         (should-not (file-exists-p file))))))
 
-(ert-deftest zr-erc-upload-yank-media-binary-and-cancellation ()
+(ert-deftest zr-erc-media-yank-media-binary-and-cancellation ()
   (let ((bytes (unibyte-string 137 80 78 71 0 255 13 10))
         file callback sent (cancellations 0))
-    (zr-erc-upload-test--conversation
-      (zr-erc-upload--install)
-      (let ((zr-erc-upload-backend-rules '((".*" custom)))
-            (zr-erc-upload-backends
+    (zr-erc-media-upload-test--conversation
+      (zr-erc-media--install)
+      (let ((zr-upload-backend-rules '((".*" custom)))
+            (zr-upload-backends
              `((custom . ,(lambda (path done)
                             (setq file path callback done)
                             (lambda () (cl-incf cancellations)))))))
@@ -424,9 +458,9 @@ URL may be a function mapping each original URL to a local endpoint."
                   ((symbol-function 'erc-send-input) (lambda (&rest _) (setq sent t))))
           (yank-media)
           (should (string-suffix-p ".png" file))
-          (should (equal (zr-erc-upload-test--read file) bytes))
-          (zr-erc-upload-cancel)
-          (zr-erc-upload-cancel)
+          (should (equal (zr-erc-media-upload-test--read file) bytes))
+          (zr-erc-media-cancel)
+          (zr-erc-media-cancel)
           (funcall callback "https://example.test/late" nil)
           (should-not sent)
           (should (equal (erc-user-input) ""))
@@ -437,7 +471,7 @@ URL may be a function mapping each original URL to a local endpoint."
     (should-not (file-exists-p file))
     (should (= cancellations 2))))
 
-(ert-deftest zr-erc-upload-copied-files-and-uri-list ()
+(ert-deftest zr-erc-media-copied-files-and-uri-list ()
   (let* ((directory (make-temp-file "erc-upload-files-" t))
          (file (expand-file-name "a b.txt" directory))
          (uri (concat "file://" (string-replace " " "%20" file)))
@@ -445,18 +479,18 @@ URL may be a function mapping each original URL to a local endpoint."
     (unwind-protect
         (progn
           (write-region "source" nil file nil 'silent)
-          (zr-erc-upload-test--conversation
-            (zr-erc-upload--install)
+          (zr-erc-media-upload-test--conversation
+            (zr-erc-media--install)
             (insert "draft ")
-            (let ((zr-erc-upload-backend-rules '((".*" custom)))
-                  (zr-erc-upload-backends
+            (let ((zr-upload-backend-rules '((".*" custom)))
+                  (zr-upload-backends
                    `((custom . ,(lambda (path done)
                                   (push path uploaded)
                                   (funcall done "https://example.test/a" nil)
                                   #'ignore)))))
               (cl-letf (((symbol-function 'erc-send-input)
                          (lambda (&rest _) (setq sent t))))
-                (dolist (type zr-erc-upload--file-types)
+                (dolist (type zr-erc-media--file-types)
                   (let ((data (concat (if (eq type 'text/uri-list) "# comment\r\n" "cut\n")
                                       uri "\n" uri "\0")))
                     (cl-letf (((symbol-function 'gui-get-selection)
@@ -469,25 +503,25 @@ URL may be a function mapping each original URL to a local endpoint."
                                (concat "draft "
                                        (string-join (make-list 4 "https://example.test/a") " "))))
                 (should (cl-every (lambda (path) (equal path file)) uploaded))
-                (should (equal (zr-erc-upload-test--read file) "source"))
+                (should (equal (zr-erc-media-upload-test--read file) "source"))
                 (setq uploaded nil)
                 (dolist (data (list (concat uri "\nhttps://example.test/a")
                                    "file://otherhost/tmp/a" "copy\n"))
-                  (should-error (zr-erc-upload--yank 'text/uri-list data) :type 'user-error))
+                  (should-error (zr-erc-media--yank 'text/uri-list data) :type 'user-error))
                 (should-not uploaded)))))
       (delete-directory directory t))))
 
-(ert-deftest zr-erc-upload-changed-conversation-does-not-deliver ()
+(ert-deftest zr-erc-media-changed-conversation-does-not-deliver ()
   (dolist (case '((nil target) (nil connection) (nil disconnected)
                   (t target) (t connection) (t disconnected)))
-    (zr-erc-upload-test--conversation
-      (let* ((zr-erc-upload-auto-send (car case))
+    (zr-erc-media-upload-test--conversation
+      (let* ((zr-erc-media-auto-send (car case))
              (change (cadr case))
              (file (make-temp-file "erc-upload-owned-")) callback sent
-             (zr-erc-upload-backend-rules '((".*" custom)))
-             (zr-erc-upload-backends
+             (zr-upload-backend-rules '((".*" custom)))
+             (zr-upload-backends
               `((custom . ,(lambda (_file done) (setq callback done) #'ignore)))))
-        (zr-erc-upload--start file nil t)
+        (zr-erc-media--start-upload file nil t)
         (pcase change
           ('target (setq erc-default-recipients '("#other")))
           ('connection (setq erc-server-process 'another-connection)))
@@ -498,43 +532,43 @@ URL may be a function mapping each original URL to a local endpoint."
         (should-not sent)
         (should (equal (erc-user-input) ""))
         (should-not (file-exists-p file))
-        (should-not zr-erc-upload--jobs)))))
+        (should-not zr-erc-media--jobs)))))
 
-(ert-deftest zr-erc-upload-module-lifecycle ()
-  (let ((erc-zr-upload-mode nil) (erc-modules nil)
+(ert-deftest zr-erc-media-module-lifecycle ()
+  (let ((erc-zr-media-mode nil) (erc-modules nil)
         (handlers yank-media--registered-handlers)
         (preferred yank-media-preferred-types))
     (unwind-protect
-        (zr-erc-upload-test--conversation
+        (zr-erc-media-upload-test--conversation
           (setq-local yank-media--registered-handlers '((text/html . ignore)))
-          (erc-zr-upload-mode 1)
-          (erc-zr-upload-mode 1)
+          (erc-zr-media-mode 1)
+          (erc-zr-media-mode 1)
           (should (eq (alist-get 'text/uri-list yank-media--registered-handlers)
-                      #'zr-erc-upload--yank))
+                      #'zr-erc-media--yank))
           (with-temp-buffer
             (erc-mode)
-            (should zr-erc-upload--yank-state))
-          (with-temp-buffer (should-not zr-erc-upload--yank-state))
-          (erc-zr-upload-mode -1)
-          (erc-zr-upload-mode -1)
+            (should zr-erc-media--yank-state))
+          (with-temp-buffer (should-not zr-erc-media--yank-state))
+          (erc-zr-media-mode -1)
+          (erc-zr-media-mode -1)
           (should (equal yank-media--registered-handlers '((text/html . ignore))))
           (should (local-variable-p 'yank-media--registered-handlers))
           (should-not (local-variable-p 'yank-media-preferred-types))
-          (should-not (memq #'zr-erc-upload--install erc-mode-hook)))
-      (erc-zr-upload-mode -1))
+          (should-not (memq #'zr-erc-media--install erc-mode-hook)))
+      (erc-zr-media-mode -1))
     (should (equal handlers yank-media--registered-handlers))
     (should (equal preferred yank-media-preferred-types))))
 
-(ert-deftest zr-erc-upload-real-curl-multipart ()
+(ert-deftest zr-erc-media-real-curl-multipart ()
   (skip-unless (executable-find "curl"))
   (let* ((directory (make-temp-file "erc-upload-http-" t))
          (file (expand-file-name "cutie,semi;quote\"slash\\猫.png" directory))
-         (bytes zr-erc-upload-test--image-bytes) sent)
+         (bytes zr-erc-media-upload-test--image-bytes) sent)
     (unwind-protect
         (progn
           (let ((coding-system-for-write 'no-conversion))
             (write-region bytes nil file nil 'silent))
-          (zr-erc-upload-test--server
+          (zr-erc-media-upload-test--server
            (lambda (base requests)
              (pcase-dolist
                  (`(,backend ,path ,url ,field ,expiry-field ,expiry)
@@ -542,19 +576,19 @@ URL may be a function mapping each original URL to a local endpoint."
                     (beacon "/beacon" "https://example.test/cutie.png" "file" nil nil)
                     (tempfile "/tempfile" "https://tempfile.org/file42/preview" "files" "expiryHours" "24")
                     (tmp0 "/tmp0" "https://tmp0.cc/api/file/file42/preview" "file" "expires" "12h")))
-               (zr-erc-upload-test--conversation
-                 (let ((zr-erc-upload-backend-rules (list (cons ".*" (list backend))))
-                       (zr-erc-upload-http-options '(:headers (("X-Test" . "erc-upload")) :proxy nil))
-                       (zr-erc-upload-expiry-hours 8))
-                   (zr-erc-upload-test--endpoint (concat base path)
+               (zr-erc-media-upload-test--conversation
+                 (let ((zr-upload-backend-rules (list (cons ".*" (list backend))))
+                       (zr-upload-http-options '(:headers (("X-Test" . "erc-upload")) :proxy nil))
+                       (zr-upload-expiry-hours 8))
+                   (zr-erc-media-upload-test--endpoint (concat base path)
                      (cl-letf (((symbol-function 'erc-send-input)
                                 (lambda (text &rest _) (push text sent) t)))
-                       (let ((job (zr-erc-upload-file file)))
-                         (zr-erc-upload-test--wait (lambda () (zr-erc-upload--job-done job))))
+                       (let ((job (zr-erc-media-upload-file file)))
+                         (zr-erc-media-upload-test--wait (lambda () (zr-erc-media--job-done job))))
                        (should-not sent)
                        (should (equal (erc-user-input) url))
-                       (should-not zr-erc-upload--jobs)
-                       (should-not (zr-erc-upload-test--buffers))
+                       (should-not zr-erc-media--jobs)
+                       (should-not (zr-erc-media-upload-test--buffers))
                        (let ((request (car (funcall requests))))
                          (should (string-match-p "X-Test: erc-upload" request))
                          (when (eq backend 'litterbox)
@@ -565,72 +599,72 @@ URL may be a function mapping each original URL to a local endpoint."
                                     request)))
                          (should (string-match-p (format "name=\"%s\"; filename\\*=" field) request))
                          (should (string-search bytes request)))
-                       (should (equal (zr-erc-upload-test--read file) bytes))))))))))
+                       (should (equal (zr-erc-media-upload-test--read file) bytes))))))))))
       (delete-directory directory t))))
 
-(ert-deftest zr-erc-upload-real-curl-failures-and-cancel ()
+(ert-deftest zr-erc-media-real-curl-failures-and-cancel ()
   (skip-unless (executable-find "curl"))
-  (zr-erc-upload-test--server
+  (zr-erc-media-upload-test--server
    (lambda (base requests)
      (dolist (path '("/error" "/bad" "/hang" "/cancel"))
-       (zr-erc-upload-test--conversation
-         (let ((zr-erc-upload-backend-rules '((".*" litterbox)))
-               (zr-erc-upload-http-options '(:timeout 1 :proxy nil)) sent
+       (zr-erc-media-upload-test--conversation
+         (let ((zr-upload-backend-rules '((".*" litterbox)))
+               (zr-upload-http-options '(:timeout 1 :proxy nil)) sent
                (file (make-temp-file "erc-upload-owned-")))
-           (zr-erc-upload-test--endpoint
+           (zr-erc-media-upload-test--endpoint
                (concat base (if (equal path "/cancel") "/hang" path))
              (cl-letf (((symbol-function 'erc-send-input) (lambda (&rest _) (setq sent t))))
-               (let ((job (zr-erc-upload--start file nil t)))
+               (let ((job (zr-erc-media--start-upload file nil t)))
                  (when (equal path "/cancel")
-                   (zr-erc-upload-test--wait
+                   (zr-erc-media-upload-test--wait
                     (lambda () (>= (length (funcall requests)) 4)))
-                   (zr-erc-upload-cancel))
-                 (zr-erc-upload-test--wait (lambda () (zr-erc-upload--job-done job))))
+                   (zr-erc-media-cancel))
+                 (zr-erc-media-upload-test--wait (lambda () (zr-erc-media--job-done job))))
                (should-not sent)
                (should (equal (erc-user-input) ""))
                (should-not (file-exists-p file))
-               (should-not zr-erc-upload--jobs)
-               (should-not (zr-erc-upload-test--buffers))))))))))
+               (should-not zr-erc-media--jobs)
+               (should-not (zr-erc-media-upload-test--buffers))))))))))
 
-(ert-deftest zr-erc-upload-real-curl-fallback ()
+(ert-deftest zr-erc-media-real-curl-fallback ()
   (skip-unless (executable-find "curl"))
-  (zr-erc-upload-test--server
+  (zr-erc-media-upload-test--server
    (lambda (base requests)
      (dolist (path '("/error" "/bad" "/hang" "/json-error" "/json-bad" "/json-no-url"))
-       (zr-erc-upload-test--conversation
+       (zr-erc-media-upload-test--conversation
          (let* ((file (make-temp-file "erc-upload-owned-"))
-                (zr-erc-upload-backend-rules '((".*" primary backup)))
-                (zr-erc-upload-backends
+                (zr-upload-backend-rules '((".*" primary backup)))
+                (zr-upload-backends
                  `((primary . ,(if (string-prefix-p "/json-" path)
-                                   #'zr-erc-upload-tempfile #'zr-erc-upload-litterbox))
-                   (backup . zr-erc-upload-beacon)))
-                (zr-erc-upload-http-options '(:timeout 1 :proxy nil))
+                                   #'zr-upload-tempfile #'zr-upload-litterbox))
+                   (backup . zr-upload-beacon)))
+                (zr-upload-http-options '(:timeout 1 :proxy nil))
                 (before (length (funcall requests))))
            (let ((coding-system-for-write 'no-conversion))
-             (write-region zr-erc-upload-test--image-bytes nil file nil 'silent))
-           (zr-erc-upload-test--endpoint
+             (write-region zr-erc-media-upload-test--image-bytes nil file nil 'silent))
+           (zr-erc-media-upload-test--endpoint
                (lambda (url) (concat base (if (string-search "beacon.host" url) "/beacon" path)))
-             (let ((job (zr-erc-upload--start file nil t)))
-               (zr-erc-upload-test--wait (lambda () (zr-erc-upload--job-done job)))
-               (should (= (length (zr-erc-upload--job-errors job)) 1))))
+             (let ((job (zr-erc-media--start-upload file nil t)))
+               (zr-erc-media-upload-test--wait (lambda () (zr-erc-media--job-done job)))
+               (should (= (length (zr-upload-job-errors (zr-erc-media--job-upload job))) 1))))
            (should (= (length (funcall requests)) (+ before 2)))
            (should (equal (erc-user-input) "https://example.test/cutie.png"))
            (dolist (request (seq-take (funcall requests) 2))
-             (should (string-search zr-erc-upload-test--image-bytes request)))
+             (should (string-search zr-erc-media-upload-test--image-bytes request)))
            (should-not (file-exists-p file))
-           (should-not zr-erc-upload--jobs)
-           (should-not (zr-erc-upload-test--buffers))))))))
+           (should-not zr-erc-media--jobs)
+           (should-not (zr-erc-media-upload-test--buffers))))))))
 
-(ert-deftest zr-erc-upload-real-curl-default-fallback ()
+(ert-deftest zr-erc-media-real-curl-default-fallback ()
   (skip-unless (executable-find "curl"))
-  (zr-erc-upload-test--server
+  (zr-erc-media-upload-test--server
    (lambda (base requests)
-     (zr-erc-upload-test--conversation
+     (zr-erc-media-upload-test--conversation
        (let ((file (make-temp-file "erc-upload-owned-"))
-             (zr-erc-upload-http-options '(:proxy nil)))
+             (zr-upload-http-options '(:proxy nil)))
          (let ((coding-system-for-write 'no-conversion))
-           (write-region zr-erc-upload-test--image-bytes nil file nil 'silent))
-         (zr-erc-upload-test--endpoint
+           (write-region zr-erc-media-upload-test--image-bytes nil file nil 'silent))
+         (zr-erc-media-upload-test--endpoint
              (lambda (url)
                (concat base
                        (pcase (url-host (url-generic-parse-url url))
@@ -639,42 +673,42 @@ URL may be a function mapping each original URL to a local endpoint."
                          ("tmp0.cc" "/json-bad")
                          ("beacon.host" "/beacon")
                          (_ (error "Unexpected upload endpoint: %s" url)))))
-           (let ((job (zr-erc-upload--start file nil t)))
-             (zr-erc-upload-test--wait (lambda () (zr-erc-upload--job-done job)))
-             (should (= (length (zr-erc-upload--job-errors job)) 3))))
+           (let ((job (zr-erc-media--start-upload file nil t)))
+             (zr-erc-media-upload-test--wait (lambda () (zr-erc-media--job-done job)))
+             (should (= (length (zr-upload-job-errors (zr-erc-media--job-upload job))) 3))))
          (should (equal
                   (mapcar (lambda (request) (cadr (split-string request " ")))
                           (reverse (funcall requests)))
                   '("/error" "/json-error" "/json-bad" "/beacon")))
          (should (equal (erc-user-input) "https://example.test/cutie.png"))
          (should-not (file-exists-p file))
-         (should-not zr-erc-upload--jobs)
-         (should-not (zr-erc-upload-test--buffers)))))))
+         (should-not zr-erc-media--jobs)
+         (should-not (zr-erc-media-upload-test--buffers)))))))
 
-(ert-deftest zr-erc-upload-real-curl-expiry-fallback ()
+(ert-deftest zr-erc-media-real-curl-expiry-fallback ()
   (skip-unless (executable-find "curl"))
-  (zr-erc-upload-test--server
+  (zr-erc-media-upload-test--server
    (lambda (base requests)
-     (zr-erc-upload-test--conversation
+     (zr-erc-media-upload-test--conversation
        (let ((file (make-temp-file "erc-upload-owned-"))
-             (zr-erc-upload-backend-rules '((".*" beacon tempfile tmp0)))
-             (zr-erc-upload-expiry-hours 72)
-             (zr-erc-upload-http-options '(:proxy nil)))
+             (zr-upload-backend-rules '((".*" beacon tempfile tmp0)))
+             (zr-upload-expiry-hours 72)
+             (zr-upload-http-options '(:proxy nil)))
          (let ((coding-system-for-write 'no-conversion))
-           (write-region zr-erc-upload-test--image-bytes nil file nil 'silent))
-         (zr-erc-upload-test--endpoint (concat base "/tmp0")
-           (let ((job (zr-erc-upload--start file nil t)))
-             (zr-erc-upload-test--wait (lambda () (zr-erc-upload--job-done job)))
-             (should (= (length (zr-erc-upload--job-errors job)) 2))))
+           (write-region zr-erc-media-upload-test--image-bytes nil file nil 'silent))
+         (zr-erc-media-upload-test--endpoint (concat base "/tmp0")
+           (let ((job (zr-erc-media--start-upload file nil t)))
+             (zr-erc-media-upload-test--wait (lambda () (zr-erc-media--job-done job)))
+             (should (= (length (zr-upload-job-errors (zr-erc-media--job-upload job))) 2))))
          (should (= (length (funcall requests)) 1))
          (should (string-search "name=\"expires\"\r\n\r\n3d\r\n" (car (funcall requests))))
          (should (equal (erc-user-input) "https://tmp0.cc/api/file/file42/preview"))
          (should-not (file-exists-p file))
-         (should-not (zr-erc-upload-test--buffers)))))))
+         (should-not (zr-erc-media-upload-test--buffers)))))))
 
-(ert-deftest zr-erc-upload-real-curl-general-files ()
+(ert-deftest zr-erc-media-real-curl-general-files ()
   (skip-unless (executable-find "curl"))
-  (zr-erc-upload-test--server
+  (zr-erc-media-upload-test--server
    (lambda (base requests)
      (pcase-dolist
          (`(,backend ,suffix ,bytes)
@@ -682,20 +716,20 @@ URL may be a function mapping each original URL to a local endpoint."
             (tempfile ".zip" ,(unibyte-string 80 75 3 4 0 255 1 10))
             (tmp0 ".txt" "ordinary text")
             (tmp0 ".zip" ,(unibyte-string 80 75 3 4 0 255 1 10))))
-       (zr-erc-upload-test--conversation
+       (zr-erc-media-upload-test--conversation
          (let ((file (make-temp-file "erc-upload-owned-" nil suffix))
                (before (length (funcall requests)))
-               (zr-erc-upload-expiry-hours 6)
-               (zr-erc-upload-http-options '(:proxy nil)))
+               (zr-upload-expiry-hours 6)
+               (zr-upload-http-options '(:proxy nil)))
            (let ((coding-system-for-write 'no-conversion))
              (write-region bytes nil file nil 'silent))
-           (zr-erc-upload-test--endpoint
+           (zr-erc-media-upload-test--endpoint
                (lambda (url)
                  (concat base (if (string-suffix-p "/signed/generate" url)
                                   "/signed" (format "/%s" backend))))
-             (let ((job (zr-erc-upload--start file backend t)))
-               (zr-erc-upload-test--wait (lambda () (zr-erc-upload--job-done job)))
-               (should-not (zr-erc-upload--job-errors job))))
+             (let ((job (zr-erc-media--start-upload file backend t)))
+               (zr-erc-media-upload-test--wait (lambda () (zr-erc-media--job-done job)))
+               (should-not (zr-upload-job-errors (zr-erc-media--job-upload job)))))
            (let* ((signed (eq backend 'tmp0))
                   (count (if signed 2 1))
                   (upload (nth (1- count) (funcall requests))))
@@ -715,44 +749,44 @@ URL may be a function mapping each original URL to a local endpoint."
                  (should-not (alist-get 'oneTimeUse data))
                  (should-not (alist-get 'ipBinding data)))))
            (should-not (file-exists-p file))
-           (should-not zr-erc-upload--jobs)
-           (should-not (zr-erc-upload-test--buffers))))))))
+           (should-not zr-erc-media--jobs)
+           (should-not (zr-erc-media-upload-test--buffers))))))))
 
-(ert-deftest zr-erc-upload-real-curl-signed-failures-and-cancel ()
+(ert-deftest zr-erc-media-real-curl-signed-failures-and-cancel ()
   (skip-unless (executable-find "curl"))
-  (zr-erc-upload-test--server
+  (zr-erc-media-upload-test--server
    (lambda (base requests)
      (dolist (path '("/error" "/json-bad" "/hang" "/cancel"))
-       (zr-erc-upload-test--conversation
+       (zr-erc-media-upload-test--conversation
          (let ((file (make-temp-file "erc-upload-owned-" nil ".txt"))
                (before (length (funcall requests)))
-               (zr-erc-upload-backend-rules '((".*" tmp0 beacon)))
-               (zr-erc-upload-http-options '(:timeout 1 :proxy nil)))
+               (zr-upload-backend-rules '((".*" tmp0 beacon)))
+               (zr-upload-http-options '(:timeout 1 :proxy nil)))
            (write-region "signed fallback payload" nil file nil 'silent)
-           (zr-erc-upload-test--endpoint
+           (zr-erc-media-upload-test--endpoint
                (lambda (url)
                  (concat base
                          (cond ((string-search "beacon.host" url) "/beacon")
                                ((string-suffix-p "/signed/generate" url)
                                 (if (equal path "/cancel") "/hang" path))
                                (t "/tmp0"))))
-             (let ((job (zr-erc-upload--start file nil t)))
+             (let ((job (zr-erc-media--start-upload file nil t)))
                (when (equal path "/cancel")
-                 (zr-erc-upload-test--wait (lambda () (= (length (funcall requests)) (+ before 2))))
-                 (zr-erc-upload-cancel))
-               (zr-erc-upload-test--wait (lambda () (zr-erc-upload--job-done job)))))
+                 (zr-erc-media-upload-test--wait (lambda () (= (length (funcall requests)) (+ before 2))))
+                 (zr-erc-media-cancel))
+               (zr-erc-media-upload-test--wait (lambda () (zr-erc-media--job-done job)))))
            (should (= (length (funcall requests)) (+ before (if (equal path "/cancel") 2 3))))
            (should (equal (erc-user-input)
                           (if (equal path "/cancel") "" "https://example.test/cutie.png")))
            (should-not (file-exists-p file))
-           (should-not zr-erc-upload--jobs)
-           (should-not (zr-erc-upload-test--buffers))))))))
+           (should-not zr-erc-media--jobs)
+           (should-not (zr-erc-media-upload-test--buffers))))))))
 
-(ert-deftest zr-erc-upload-signed-synchronous-handoff-and-cancel ()
+(ert-deftest zr-erc-media-signed-synchronous-handoff-and-cancel ()
   (dolist (finish '(success cancel))
-    (zr-erc-upload-test--conversation
+    (zr-erc-media-upload-test--conversation
       (let* ((file (make-temp-file "erc-upload-owned-" nil ".txt")) second cancellations
-             (zr-erc-upload-backend-rules '((".*" tmp0))))
+             (zr-upload-backend-rules '((".*" tmp0))))
         (write-region "ordinary file" nil file nil 'silent)
         (cl-letf (((symbol-function 'zr-http-request)
                    (lambda (url &rest arguments)
@@ -765,28 +799,28 @@ URL may be a function mapping each original URL to a local endpoint."
                    (lambda (request)
                      (push request cancellations)
                      (when (eq request 'signed-request) (funcall second nil "Cancelled")))))
-          (let ((job (zr-erc-upload--start file nil t)))
+          (let ((job (zr-erc-media--start-upload file nil t)))
             (should (equal cancellations '(upload-request)))
-            (should-not (zr-erc-upload--job-done job))
+            (should-not (zr-erc-media--job-done job))
             (if (eq finish 'success)
                 (funcall second '(:status 200 :body "{\"signedUrl\":\"https://example.test/signed\"}") nil)
-              (zr-erc-upload-cancel))
+              (zr-erc-media-cancel))
             (funcall second '(:status 200 :body "{\"signedUrl\":\"https://example.test/late\"}") nil)
             (should (equal cancellations '(signed-request upload-request)))
             (should (equal (erc-user-input) (if (eq finish 'success) "https://example.test/signed" "")))
-            (should (zr-erc-upload--job-done job))
+            (should (zr-erc-media--job-done job))
             (should-not (file-exists-p file))))))))
 
-(ert-deftest zr-erc-upload-signed-preserves-http-settings ()
-  (zr-erc-upload-test--conversation
+(ert-deftest zr-erc-media-signed-preserves-http-settings ()
+  (zr-erc-media-upload-test--conversation
     (let* ((file (make-temp-file "erc-upload-owned-" nil ".txt")) first second
-           (zr-erc-upload-backend-rules '((".*" tmp0)))
+           (zr-upload-backend-rules '((".*" tmp0)))
            (zr-http-default-options
             (lambda (url)
               `(:timeout 20 :proxy inherit
                 :headers (("X-Global" . ,(if (string-suffix-p "/signed/generate" url)
                                              "signing" "upload"))))))
-           (zr-erc-upload-http-options '(:timeout 11 :proxy nil :headers (("X-Test" . "original")))))
+           (zr-upload-http-options '(:timeout 11 :proxy nil :headers (("X-Test" . "original")))))
       (write-region "ordinary file" nil file nil 'silent)
       (cl-letf (((symbol-function 'zr-http-request)
                  (lambda (url &rest arguments)
@@ -802,24 +836,24 @@ URL may be a function mapping each original URL to a local endpoint."
                        (setq first (plist-get arguments :callback))))
                    'request))
                 ((symbol-function 'zr-http-cancel) #'ignore))
-        (let ((job (zr-erc-upload--start file nil t)))
-          (setq zr-erc-upload-http-options '(:timeout 90 :headers (("X-Test" . "changed")))
+        (let ((job (zr-erc-media--start-upload file nil t)))
+          (setq zr-upload-http-options '(:timeout 90 :headers (("X-Test" . "changed")))
                 zr-http-default-options '(:headers (("X-Other" . "wrong-buffer"))))
           (with-temp-buffer
             (funcall first '(:status 200 :body "{\"success\":true,\"fileId\":\"file42\"}") nil))
           (funcall second '(:status 200 :body "{\"signedUrl\":\"https://example.test/signed\"}") nil)
-          (should (zr-erc-upload--job-done job))
+          (should (zr-erc-media--job-done job))
           (should (equal (erc-user-input) "https://example.test/signed"))
           (should-not (file-exists-p file)))))))
 
-(ert-deftest zr-erc-upload-signed-retention-and-startup-fallback ()
+(ert-deftest zr-erc-media-signed-retention-and-startup-fallback ()
   (dolist (hours '(1 336))
-    (zr-erc-upload-test--conversation
+    (zr-erc-media-upload-test--conversation
       (let* ((file (make-temp-file "erc-upload-owned-" nil ".txt")) calls
-             (zr-erc-upload-expiry-hours hours)
-             (zr-erc-upload-backend-rules '((".*" tmp0 backup)))
-             (zr-erc-upload-backends
-              `((tmp0 . zr-erc-upload-tmp0)
+             (zr-upload-expiry-hours hours)
+             (zr-upload-backend-rules '((".*" tmp0 backup)))
+             (zr-upload-backends
+              `((tmp0 . zr-upload-tmp0)
                 (backup . ,(lambda (_file done)
                              (funcall done "https://example.test/backup" nil) #'ignore)))))
         (write-region "ordinary file" nil file nil 'silent)
@@ -832,12 +866,12 @@ URL may be a function mapping each original URL to a local endpoint."
                                 '(:status 200 :body "{\"success\":true,\"fileId\":\"file42\"}") nil))
                      'request))
                   ((symbol-function 'zr-http-cancel) #'ignore))
-          (let ((job (zr-erc-upload--start file nil t)))
-            (should (zr-erc-upload--job-done job))
-            (should (= (length (zr-erc-upload--job-errors job)) 1))))
+          (let ((job (zr-erc-media--start-upload file nil t)))
+            (should (zr-erc-media--job-done job))
+            (should (= (length (zr-upload-job-errors (zr-erc-media--job-upload job))) 1))))
         (should (= (length calls) (if (= hours 1) 2 0)))
         (should (equal (erc-user-input) "https://example.test/backup"))
         (should-not (file-exists-p file))))))
 
-(provide 'zr-erc-upload-test)
-;;; zr-erc-upload-test.el ends here
+(provide 'zr-erc-media-upload-test)
+;;; zr-erc-media-upload-test.el ends here
