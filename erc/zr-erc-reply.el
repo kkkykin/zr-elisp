@@ -12,7 +12,9 @@
 ;; Or use M-x erc-zr-reply-mode, including on existing connections.
 ;; Write a reply in ERC's input area, then put point on the original
 ;; message and use M-x zr-erc-reply or M-RET to send it.  Input is literal
-;; text, including a leading slash.  With zr-multiline, M-RET in the input
+;; text, including a leading slash.  An active region is quoted after the
+;; draft; customize `zr-erc-reply-region-quote' to replace a placeholder
+;; instead, or disable quoting.  With zr-multiline, M-RET in the input
 ;; area opens its editor.  C-x C-s returns the draft before choosing a reply.
 ;; Replies are marked in the right fringe, or with ↪ at the end of the first
 ;; line if the right fringe is hidden.  Put point on a reply to highlight the
@@ -45,6 +47,19 @@
   "IRCv3 replies for ERC."
   :group 'erc
   :prefix "zr-erc-reply-")
+
+(defcustom zr-erc-reply-region-quote 'append
+  "How to include an active region in the reply body.
+Use `append' to add a Markdown blockquote after the input draft, or nil
+to leave the draft unchanged.  A nonempty string replaces every literal,
+case-sensitive occurrence of that placeholder in the draft with the quote.
+Put the placeholder on its own line for Markdown blockquote formatting.
+If the placeholder is absent, append the quote instead.
+Without an active, nonempty region, the draft is unchanged."
+  :type '(choice (const :tag "Append quote" append)
+                 (string :tag "Replace placeholder")
+                 (const :tag "Off" nil))
+  :group 'zr-erc-reply)
 
 (defcustom zr-erc-reply-context-when-offscreen t
   "Where to show the original message when it is outside the window.
@@ -363,40 +378,70 @@ Use ORIGINAL, its current buffer position, if available."
               (setq zr-erc-reply--context-echo
                     (minibuffer-message "↪ %s" (zr-erc-reply--preview position original)))))))))))
 
+(defun zr-erc-reply--quote-region (text region)
+  "Include REGION as a Markdown blockquote in draft TEXT, when configured."
+  (if (and zr-erc-reply-region-quote region)
+      (let ((quote (concat "> " (string-replace "\n" "\n> " region))))
+        (when (and (stringp zr-erc-reply-region-quote)
+                   (string-empty-p zr-erc-reply-region-quote))
+          (user-error "Reply quote placeholder must not be empty"))
+        (if (and (stringp zr-erc-reply-region-quote)
+                 (string-search zr-erc-reply-region-quote text))
+            (string-replace zr-erc-reply-region-quote quote text)
+          (concat text
+                  (unless (or (string-empty-p text) (string-suffix-p "\n" text))
+                    "\n")
+                  quote)))
+    text))
+
 ;;;###autoload
 (defun zr-erc-reply ()
   "Send ERC's input draft as a reply to the message at point.
 Write the reply first, then move point to its original message and invoke
 this command.  The body is literal text, including a leading slash.
+An active region becomes a Markdown blockquote according to
+`zr-erc-reply-region-quote'.  A region alone can form the reply body.
 Each line references the same original message.  With zr-multiline, keep
 multiline replies in one batch.  Retain the draft if sending fails or quits."
   (interactive)
-  (zr-erc-reply--check)
-  (save-restriction
-    (widen)
-    (let* ((text (buffer-substring erc-input-marker (erc-end-of-input-line)))
-           completed
-           (zr-erc-reply--outgoing
-            (cons (erc-default-target)
-                  (get-text-property (point) 'zr-erc-reply-msgid)))
-           ;; A reply body is text, never an ERC slash command.
-           (erc-command-regexp "\\`\\b\\B")
-           (erc-accidental-paste-threshold-seconds nil)
-           (erc-send-completed-hook
-            (cons (lambda (_text) (setq completed t)) erc-send-completed-hook)))
-      (when (string-blank-p text) (user-error "Reply is empty"))
-      (save-excursion
-        (goto-char (point-max))
-        (condition-case err
-            (erc-send-current-line)
-          ((error quit)
-           ;; A completion hook can fail after the message was sent.
-           (unless completed
-             (let ((inhibit-read-only t))
-               (delete-region erc-input-marker (erc-end-of-input-line))
-               (goto-char erc-input-marker)
-               (insert text)))
-           (signal (car err) (cdr err))))))))
+  (let* ((region (when (and (use-region-p)
+                           (< (region-beginning) (region-end)))
+                  (buffer-substring-no-properties
+                   (region-beginning) (region-end))))
+         ;; At the region's end, point is outside the selected text.
+         (position (if (and region (= (point) (region-end)))
+                       (1- (point))
+                     (point))))
+    (zr-erc-reply--check position)
+    (save-restriction
+      (widen)
+      (let* ((draft (buffer-substring erc-input-marker (erc-end-of-input-line)))
+             (text (zr-erc-reply--quote-region draft region))
+             completed
+             (zr-erc-reply--outgoing
+              (cons (erc-default-target)
+                    (get-text-property position 'zr-erc-reply-msgid)))
+             ;; A reply body is text, never an ERC slash command.
+             (erc-command-regexp "\\`\\b\\B")
+             (erc-accidental-paste-threshold-seconds nil)
+             (erc-send-completed-hook
+              (cons (lambda (_text) (setq completed t)) erc-send-completed-hook)))
+        (when (string-blank-p text) (user-error "Reply is empty"))
+        (save-excursion
+          (goto-char (point-max))
+          (unwind-protect
+              (progn
+                (unless (equal text draft)
+                  (let ((inhibit-read-only t))
+                    (delete-region erc-input-marker (erc-end-of-input-line))
+                    (insert text)))
+                (erc-send-current-line))
+            ;; A completion hook can fail after the message was sent.
+            (unless completed
+              (let ((inhibit-read-only t))
+                (delete-region erc-input-marker (erc-end-of-input-line))
+                (goto-char erc-input-marker)
+                (insert draft)))))))))
 
 (defun zr-erc-reply--reply-at-point ()
   "Handle message history as a reply action when the reply module is enabled."
@@ -407,16 +452,16 @@ multiline replies in one batch.  Retain the draft if sending fails or quits."
     (call-interactively #'zr-erc-reply)
     t))
 
-(defun zr-erc-reply--check ()
-  "Check that point and this connection allow replying."
+(defun zr-erc-reply--check (position)
+  "Check that POSITION and this connection allow replying."
   (unless (and erc-zr-reply-mode (derived-mode-p 'erc-mode))
     (user-error "Enable erc-zr-reply-mode in ERC first"))
   (unless (and (erc-server-process-alive) (erc-default-target))
     (user-error "Reply requires a connected conversation buffer"))
   (unless (zr-erc-reply--cap-p "message-tags")
     (user-error "This server has not acknowledged message-tags"))
-  (unless (and (< (point) erc-insert-marker)
-               (get-text-property (point) 'zr-erc-reply-msgid))
+  (unless (and (< position erc-insert-marker)
+               (get-text-property position 'zr-erc-reply-msgid))
     (user-error "No server message ID at point")))
 
 ;;;###autoload

@@ -35,6 +35,21 @@ when the right fringe is hidden. Pause on a reply to highlight the original
 in the current window or see its excerpt if it is offscreen.
 Run `M-x zr-erc-reply-jump` anywhere in the reply to visit the original.
 
+With an active region, `zr-erc-reply` prefixes each selected line with `> `
+and appends this Markdown blockquote after the draft. An empty draft can
+send just the quote. Set `zr-erc-reply-region-quote` to a placeholder string
+to replace every literal occurrence in the input instead; place it on its
+own line. If the placeholder is absent, the quote is appended. Set the
+option to `nil` to disable region quoting, or to `append` for the default.
+Without an active region, the draft is sent as written. A failed or cancelled
+send restores the original draft, including any placeholder.
+
+```elisp
+(setq zr-erc-reply-region-quote "{{quote}}")
+;; Input: "My reply\n{{quote}}"; selected text: "original message"
+;; Sends: "My reply\n> original message"
+```
+
 `zr-erc-reply-context-when-offscreen` defaults to `t` for the echo area.
 Set it to `overlay` to show a temporary excerpt at the top of the selected
 window, or to `nil` to turn off offscreen excerpts.

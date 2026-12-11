@@ -485,6 +485,47 @@
             (should (string-prefix-p "@+reply=original BATCH +" (caar erc-server-flood-queue))))
         (erc-zr-multiline-mode -1)))))
 
+(ert-deftest zr-erc-reply-region-quote-multiline-batch-and-limit ()
+  (zr-erc-multiline-test--with-server
+    (let ((erc-zr-reply-mode t) (transient-mark-mode t)
+          (zr-erc-reply-region-quote "[quote]")
+          (original "previous message\n\n  第二行"))
+      (setq zr-erc-reply--caps '("message-tags")
+            erc-channel-users (make-hash-table :test #'equal))
+      (erc-zr-multiline-mode 1)
+      (unwind-protect
+          (progn
+            (erc-display-message nil nil (current-buffer)
+                                 (propertize original 'zr-erc-reply-msgid "original"))
+            (goto-char (point-max))
+            (insert "reply\n[quote]")
+            (goto-char (point-min))
+            (search-forward original)
+            (set-mark (- (point) (length original)))
+            (setq mark-active t
+                  zr-erc-multiline--offered
+                  '(("draft/multiline" . "max-bytes=16,max-lines=4")))
+            (should-error (zr-erc-reply) :type 'user-error)
+            (should (equal (erc-user-input) "reply\n[quote]"))
+            (should-not erc-server-flood-queue)
+            (setq zr-erc-multiline--offered
+                  '(("draft/multiline" . "max-bytes=100,max-lines=4")))
+            (let* (completed
+                   (erc-send-completed-hook
+                    (list (lambda (text) (setq completed text)))))
+              (zr-erc-reply)
+              (should (equal completed "reply\n> previous message\n> \n>   第二行")))
+            (should (string-empty-p (erc-user-input)))
+            (should (= 1 (length erc-server-flood-queue)))
+            (let ((wire (caar erc-server-flood-queue)))
+              (should (string-prefix-p "@+reply=original BATCH +" wire))
+              (should (equal
+                       (cl-loop for line in (split-string wire "\r\n" t)
+                                when (string-match " PRIVMSG #test :\\(.*\\)\\'" line)
+                                collect (match-string 1 line))
+                       '("reply" "> previous message" "> " ">   第二行")))))
+        (erc-zr-multiline-mode -1)))))
+
 (ert-deftest zr-erc-reply-completion-error-keeps-sent-input-cleared ()
   (zr-erc-multiline-test--with-server
     (setq erc-channel-users (make-hash-table :test #'equal))

@@ -331,6 +331,143 @@
           (should-not zr-erc-reply--context-timer))
       (erc-zr-reply-mode -1))))
 
+(defmacro zr-erc-reply-test--with-server (&rest body)
+  "Run BODY with a connected ERC buffer and a captured send queue."
+  (declare (indent 0))
+  `(with-temp-buffer
+     (let ((erc-modules nil) (erc-zr-reply-mode t)
+           (erc-server-auto-reconnect nil)
+           (erc-send-modify-hook nil) (erc-send-post-hook nil)
+           (transient-mark-mode t)
+           (zr-erc-reply-region-quote 'append))
+       (erc-mode)
+       (setq-local erc-send-completed-hook nil)
+       (setq erc-server-process
+             (make-pipe-process :name "reply-test" :buffer (current-buffer)
+                                :noquery t :sentinel #'ignore :filter #'ignore)
+             erc-server-current-nick "me" erc-session-server "test"
+             erc-server-connected t erc-default-recipients '("#test")
+             erc-server-users (make-hash-table :test #'equal)
+             erc-channel-users (make-hash-table :test #'equal)
+             zr-erc-reply--caps '("message-tags"))
+       (zr-erc-reply-test--insert "parent" "original line\n\n  第二行 \\&")
+       (add-text-properties (point-min) (point-max) '(read-only t))
+       (erc--initialize-markers (point) nil)
+       (unwind-protect
+           (cl-letf (((symbol-function 'erc-server-send-queue) #'ignore))
+             ,@body)
+         (when erc-server-flood-timer (cancel-timer erc-server-flood-timer))
+         (delete-process erc-server-process)))))
+
+(defun zr-erc-reply-test--select (text)
+  "Activate a region containing literal TEXT in the original message."
+  (goto-char (point-min))
+  (search-forward text erc-insert-marker)
+  (set-mark (- (point) (length text)))
+  (setq mark-active t))
+
+(ert-deftest zr-erc-reply-region-quoting-through-prompt ()
+  (pcase-dolist
+      (`(,option ,draft ,selection ,expected)
+       '((append "答复" "original line\n\n  第二行 \\&\n"
+                 "答复\n> original line\n> \n>   第二行 \\&\n> ")
+         ("[q.*]" "Before\n[q.*]\nAfter\n[q.*]" "original line\n\n  第二行 \\&"
+          "Before\n> original line\n> \n>   第二行 \\&\nAfter\n> original line\n> \n>   第二行 \\&")
+         ("[quote]" "[QUOTE]" "original" "[QUOTE]\n> original")
+         (nil "/literal reply" "original" "/literal reply")
+         ("[quote]" "[quote]" nil "[quote]")
+         (append "" "original" "> original")
+         (append "reply\n" "original" "reply\n> original")))
+    (zr-erc-reply-test--with-server
+      (setq zr-erc-reply-region-quote option)
+      (goto-char (point-max))
+      (insert draft)
+      (if selection
+          (zr-erc-reply-test--select selection)
+        (goto-char (point-min))
+        (setq mark-active nil))
+      (let (sent)
+        (add-hook 'erc-send-completed-hook (lambda (text) (setq sent text)) nil t)
+        (call-interactively #'zr-erc-reply)
+        (should (equal sent expected))
+        (should (string-empty-p (erc-user-input)))
+        (should (equal (mapcar #'car erc-server-flood-queue)
+                       (mapcar (lambda (line)
+                                 (concat "@+reply=parent PRIVMSG #test :" line "\r\n"))
+                               (split-string expected "\n"))))))))
+
+(ert-deftest zr-erc-reply-region-reversed-and-narrowed ()
+  (dolist (reversed '(nil t))
+    (zr-erc-reply-test--with-server
+      (goto-char (point-max))
+      (insert "reply")
+      (zr-erc-reply-test--select "original")
+      (when reversed (exchange-point-and-mark))
+      (narrow-to-region (region-beginning) (region-end))
+      (let ((start (point-min)) (end (point-max)) (position (point)))
+        (zr-erc-reply)
+        (should (= start (point-min)))
+        (should (= end (point-max)))
+        (should (= position (point)))
+        (should (equal (mapcar #'car erc-server-flood-queue)
+                       '("@+reply=parent PRIVMSG #test :reply\r\n"
+                         "@+reply=parent PRIVMSG #test :> original\r\n")))))))
+
+(ert-deftest zr-erc-reply-region-failure-restores-draft ()
+  (dolist (failure '(error quit abort))
+    (zr-erc-reply-test--with-server
+      (setq zr-erc-reply-region-quote "[quote]")
+      (goto-char (point-max))
+      (insert (propertize "/reply\n[quote]" 'zr-test-draft t))
+      (zr-erc-reply-test--select "original")
+      (let ((draft (buffer-substring erc-input-marker (point-max)))
+            (position (point)))
+        (add-hook 'erc--input-review-functions
+                  (lambda (state)
+                    (should (equal (erc--input-split-string state)
+                                   "/reply\n> original"))
+                    (pcase failure
+                      ('abort (setf (erc--input-split-abortp state) '(test)))
+                      (_ (signal failure '("Send failed")))))
+                  -100 t)
+        (if (eq failure 'abort)
+            (zr-erc-reply)
+          (condition-case err
+              (progn (zr-erc-reply) (ert-fail "Expected send failure"))
+            ((error quit) (should (eq (car err) failure)))))
+        (should (= position (point)))
+        (should (equal-including-properties
+                 (buffer-substring erc-input-marker (point-max)) draft))
+        (should-not erc-server-flood-queue)))))
+
+(ert-deftest zr-erc-reply-region-completion-error-keeps-sent-draft-cleared ()
+  (zr-erc-reply-test--with-server
+    (goto-char (point-max))
+    (insert "reply")
+    (zr-erc-reply-test--select "original")
+    (add-hook 'erc-send-completed-hook (lambda (_) (error "Completion failed")) nil t)
+    (should-error (zr-erc-reply))
+    (should (string-empty-p (erc-user-input)))
+    (should (= (length erc-server-flood-queue) 2))))
+
+(ert-deftest zr-erc-reply-region-empty-placeholder-and-empty-draft ()
+  (zr-erc-reply-test--with-server
+    (goto-char (point-max))
+    (insert "reply")
+    (zr-erc-reply-test--select "original")
+    (setq zr-erc-reply-region-quote "")
+    (should-error (zr-erc-reply) :type 'user-error)
+    (should (equal (erc-user-input) "reply"))
+    (should-not erc-server-flood-queue))
+  (dolist (active '(nil t))
+    (zr-erc-reply-test--with-server
+      (goto-char (point-min))
+      (set-mark (point))
+      (setq mark-active active)
+      (should-error (zr-erc-reply) :type 'user-error)
+      (should (string-empty-p (erc-user-input)))
+      (should-not erc-server-flood-queue))))
+
 (defun zr-erc-reply-test--wait (predicate)
   "Wait at most ten seconds for PREDICATE while processing network input."
   (let ((deadline (+ (float-time) 10)))
