@@ -38,6 +38,7 @@
             (zr-shadowfile--inhibit-automatic nil)
             (zr-shadowfile-mode nil)
             (zr-shadowfile-noquery t)
+            (zr-shadowfile-passphrase-function nil)
             (zr-shadowfile-copy-on-exit t)
             (zr-shadowfile-exit-timeout 5)
             (after-save-hook nil)
@@ -175,6 +176,45 @@
   "Write CONTENTS to FILE, creating its parent directories."
   (make-directory (file-name-directory file) t)
   (write-region contents nil file nil 'silent))
+
+(defun zr-shadowfile-test--gpg (&rest args)
+  "Run GPG ARGS using the isolated `epg-gpg-home-directory'."
+  (with-temp-buffer
+    (let ((status (apply #'call-process "gpg" nil t nil
+                         "--homedir" epg-gpg-home-directory "--batch" args)))
+      (ert-info ((buffer-string)) (should (eq status 0))))))
+
+(defmacro zr-shadowfile-test--with-gpg (public &rest body)
+  "Run BODY with an isolated GPG home, optionally generating a PUBLIC key."
+  (declare (indent 1) (debug (form body)))
+  `(progn
+     (skip-unless (executable-find "gpg"))
+     (let ((epg-gpg-home-directory (expand-file-name "gpg/")))
+       (make-directory epg-gpg-home-directory)
+       (set-file-modes epg-gpg-home-directory #o700)
+       ;; Bound KDF work in tests; production uses the user's GPG settings.
+       (zr-shadowfile-test--write (expand-file-name "gpg.conf" epg-gpg-home-directory)
+                                  "s2k-count 65536\n")
+       (unwind-protect
+           (progn
+             (when ,public
+               (zr-shadowfile-test--gpg "--pinentry-mode" "loopback" "--passphrase" ""
+                                       "--quick-generate-key" "zr-shadowfile-tests@example.invalid"
+                                       "rsa2048" "encr" "0"))
+             ,@body)
+         (when (executable-find "gpgconf")
+           (call-process "gpgconf" nil nil nil "--homedir" epg-gpg-home-directory
+                         "--kill" "gpg-agent"))))))
+
+(defun zr-shadowfile-test--decrypt (file &optional passphrase)
+  "Decrypt FILE's disk bytes with the test key or PASSPHRASE."
+  (let ((context (epg-make-context 'OpenPGP)))
+    (setf (epg-context-pinentry-mode context) 'loopback)
+    (epg-context-set-passphrase-callback
+     context (lambda (_context _key _data)
+               (if passphrase (copy-sequence passphrase)
+                 (ert-fail "Unexpected passphrase request"))))
+    (epg-decrypt-string context (zr-shadowfile-test--bytes file))))
 
 (defun zr-shadowfile-test--git (directory &rest args)
   "Run Git ARGS in DIRECTORY, reporting its output on failure."
@@ -434,7 +474,7 @@
         (should-not (file-exists-p lock))
         (should (equal (zr-shadowfile-test--records)
                        (list (list file target nil nil (zr-shadowfile--fingerprint file)
-                                   'overwrite nil))))))))
+                                   'overwrite nil nil))))))))
 
 (ert-deftest zr-shadowfile-shutdown-releases-the-lock-when-state-writing-fails ()
   (zr-shadowfile-test--with-state
@@ -2165,7 +2205,7 @@
               (let ((old (car events)))
                 (should (equal (car (zr-shadowfile-test--records))
                                (list file target 10 1010.0 (zr-shadowfile--fingerprint file)
-                                     'overwrite nil)))
+                                     'overwrite nil nil)))
                 (zr-shadowfile-mode -1)
                 (when clear-memory (clrhash zr-shadowfile--pending))
                 (setq now 1004.0)
@@ -2234,7 +2274,7 @@
               (should (= calls 1))
               (should (equal (car (zr-shadowfile-test--records))
                              (list file target 10 nil (zr-shadowfile--fingerprint file)
-                                   'overwrite nil)))
+                                   'overwrite nil nil)))
               (setq now 1020.0)
               (zr-shadowfile-test--fire event)
               (should (= calls 1))
@@ -2253,7 +2293,7 @@
       (zr-shadowfile-test--write file "Saved")
       (zr-shadowfile-mode -1)
       (setf (multisession-value (zr-shadowfile--make-state))
-            (list :pending (list (list file target nil nil nil 'overwrite nil))
+            (list :pending (list (list file target nil nil nil 'overwrite nil nil))
                   :copied nil :versions nil))
       (setq zr-shadowfile-rules (list (list :source file :destination target :async 0)))
       (zr-shadowfile-mode 1)
@@ -2261,7 +2301,7 @@
         (should-not (zr-shadowfile--task-async task))
         (should-not (zr-shadowfile--task-timer task)))
       (should (equal (zr-shadowfile-test--records)
-                     (list (list file target nil nil nil 'overwrite nil))))
+                     (list (list file target nil nil nil 'overwrite nil nil))))
       (let ((batch (zr-shadowfile-copy-files t)))
         (should (zr-shadowfile--batch-done batch)))
       (should (equal (zr-shadowfile-test--bytes target) "Saved")))))
@@ -2271,7 +2311,7 @@
     (zr-shadowfile-test--with-state
       (zr-shadowfile-mode -1)
       (setf (multisession-value (zr-shadowfile--make-state))
-            (list :pending (list (append '("/source" "/destination") settings '(nil overwrite nil)))
+            (list :pending (list (append '("/source" "/destination") settings '(nil overwrite nil nil)))
                   :copied nil :versions nil))
       (should-error (zr-shadowfile-mode 1) :type 'user-error)
       (should-not zr-shadowfile-mode)
@@ -2310,7 +2350,7 @@
                 (should (zerop async-calls))
                 (should (equal (car (zr-shadowfile-test--records))
                                (list file target nil nil (zr-shadowfile--fingerprint file)
-                                     'overwrite nil)))
+                                     'overwrite nil nil)))
                 (let ((batch (zr-shadowfile-copy-files t)))
                   (should (zr-shadowfile--batch-done batch)))
                 (should (= sync-calls 1))
@@ -2346,7 +2386,7 @@
               (should (zerop sync-calls))
               (should (equal (car (zr-shadowfile-test--records))
                              (list file target policy nil (zr-shadowfile--fingerprint file)
-                                   'overwrite nil)))
+                                   'overwrite nil nil)))
               (setq finish t)
               (let ((batch (zr-shadowfile-copy-files t)))
                 (should (zr-shadowfile--batch-done batch)))
@@ -2387,7 +2427,7 @@
             (should (zerop sync-calls))
             (should (equal (car (zr-shadowfile-test--records))
                            (list second (concat target "second.txt") nil nil
-                                 (zr-shadowfile--fingerprint second) 'overwrite nil)))
+                                 (zr-shadowfile--fingerprint second) 'overwrite nil nil)))
             (let ((batch (zr-shadowfile-copy-files t)))
               (should (zr-shadowfile--batch-done batch)))
             (should (= sync-calls 1))
@@ -2669,7 +2709,7 @@
             (list :pending (list (list file target nil nil nil)) :copied nil))
       (zr-shadowfile-mode 1)
       (should (equal (zr-shadowfile-test--records)
-                     (list (list file target nil nil nil 'overwrite nil))))
+                     (list (list file target nil nil nil 'overwrite nil nil))))
       (should (= (zr-shadowfile-test--copy-files t) 1))
       (should (equal (zr-shadowfile-test--bytes target) "saved")))))
 
@@ -2853,6 +2893,251 @@
             (should (cl-every
                      (lambda (file) (string-prefix-p (concat remote-root "_backup/" name "/") file))
                      files))))))))
+
+(ert-deftest zr-shadowfile-encryption-rule-options-are-validated ()
+  (dolist (encrypt '(nil t ("fingerprint") ("first" "second")))
+    (let ((zr-shadowfile-rules
+           (list (list :source "~/notes.org" :destination "~/copy.org.gpg" :encrypt encrypt))))
+      (should (equal (plist-get (car (zr-shadowfile--rules)) :encrypt) encrypt))))
+  (dolist (encrypt '("key" 1 symmetric ("") (t) ("key" . "other")))
+    (let ((zr-shadowfile-rules
+           (list (list :source "~/notes.org" :destination "~/copy.org.gpg" :encrypt encrypt))))
+      (should-error (zr-shadowfile--rules) :type 'user-error))))
+
+(ert-deftest zr-shadowfile-encryption-symmetric-copies-preserve-saved-binary-bytes ()
+  (zr-shadowfile-test--with-state
+    (zr-shadowfile-test--with-gpg nil
+      (let* ((file (expand-file-name "source.bin"))
+             (target (expand-file-name "renamed.gpg"))
+             (bytes (concat (unibyte-string 0 255 13 10)
+                            (encode-coding-string "中文\r\n" 'utf-8)))
+             (secret "shadowfile test secret")
+             (zr-shadowfile-passphrase-function (lambda (_source _target) secret)))
+        (zr-shadowfile--write-bytes bytes file)
+        (setq zr-shadowfile-rules (list (list :source file :destination target :encrypt t)))
+        (zr-shadowfile-queue-file file)
+        (should (= (zr-shadowfile-test--copy-files t) 1))
+        (should (equal (zr-shadowfile-test--bytes file) bytes))
+        (should-not (equal (zr-shadowfile-test--bytes target) bytes))
+        (should (equal (zr-shadowfile-test--decrypt target secret) bytes))
+        (should (equal secret "shadowfile test secret"))
+        (should-not (string-match-p (regexp-quote secret)
+                                    (zr-shadowfile-test--bytes (zr-shadowfile-test--storage-file))))))))
+
+(ert-deftest zr-shadowfile-encryption-directory-public-key-copies-append-gpg ()
+  (zr-shadowfile-test--with-state
+    (zr-shadowfile-test--with-gpg t
+      (let* ((source (expand-file-name "source/"))
+             (target (expand-file-name "target/"))
+             (file (expand-file-name "nested/notes.org" source))
+             (destination (expand-file-name "nested/notes.org.gpg" target)))
+        (zr-shadowfile-test--write file "Saved notes\n")
+        (zr-shadowfile-test--write (expand-file-name "ignored.txt" source) "Ignored")
+        (setq zr-shadowfile-rules
+              (list (list :source source :destination target :include "\\.org\\'"
+                          :encrypt '("zr-shadowfile-tests@example.invalid"))))
+        (should (= (zr-shadowfile-queue-directory source) 1))
+        (should (= (zr-shadowfile-test--copy-files t) 1))
+        (should (equal (zr-shadowfile-test--decrypt destination) "Saved notes\n"))
+        (should (equal (zr-shadowfile-test--bytes file) "Saved notes\n"))
+        (should-not (file-exists-p (expand-file-name "ignored.txt.gpg" target)))
+        (should (= (zr-shadowfile-queue-directory source) 0))))))
+
+(ert-deftest zr-shadowfile-encryption-missing-recipient-keeps-old-target-and-task ()
+  (zr-shadowfile-test--with-state
+    (zr-shadowfile-test--with-gpg nil
+      (let ((file (expand-file-name "notes.txt")) (target (expand-file-name "copy.gpg")))
+        (zr-shadowfile-test--write file "New contents")
+        (zr-shadowfile--write-bytes "Old contents" target)
+        (setq zr-shadowfile-rules
+              (list (list :source file :destination target :encrypt '("missing@example.invalid"))))
+        (zr-shadowfile-queue-file file)
+        (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (ert-fail "Recipient must not fall back to a passphrase"))))
+          (should (= (zr-shadowfile-test--copy-files t) 0)))
+        (should (equal (zr-shadowfile-test--bytes target) "Old contents"))
+        (should (equal (zr-shadowfile-test--state) (list (cons file target))))))))
+
+(ert-deftest zr-shadowfile-encryption-ambiguous-recipient-is-rejected ()
+  (skip-unless (executable-find "gpg"))
+  (cl-letf (((symbol-function 'epg-list-keys) (lambda (&rest _) '(first second))))
+    (should-error (zr-shadowfile--encrypt-bytes "saved" '("ambiguous") '("source" . "target") nil)
+                  :type 'user-error)))
+
+(ert-deftest zr-shadowfile-encryption-manual-symmetric-copy-prompts-with-confirmation ()
+  (zr-shadowfile-test--with-state
+    (zr-shadowfile-test--with-gpg nil
+      (let ((file (expand-file-name "notes.txt")) (target (expand-file-name "copy.gpg")) asked)
+        (zr-shadowfile-test--write file "Saved")
+        (setq zr-shadowfile-rules (list (list :source file :destination target :encrypt t)))
+        (zr-shadowfile-queue-file file)
+        (cl-letf (((symbol-function 'read-passwd)
+                   (lambda (_prompt confirm &rest _)
+                     (should confirm) (setq asked t) (copy-sequence "test secret"))))
+          (should (= (zr-shadowfile-test--copy-files t) 1)))
+        (should asked)
+        (should (equal (zr-shadowfile-test--decrypt target "test secret") "Saved"))))))
+
+(ert-deftest zr-shadowfile-encryption-automatic-symmetric-copy-never-prompts ()
+  (zr-shadowfile-test--with-state
+    (zr-shadowfile-test--with-gpg nil
+      (let ((file (expand-file-name "notes.txt")) (target (expand-file-name "copy.gpg")))
+        (zr-shadowfile-test--write file "Initial")
+        (setq zr-shadowfile-rules (list (list :source file :destination target :encrypt t :async 0)))
+        (zr-shadowfile-test--with-clock
+          (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (ert-fail "Automatic copy prompted"))))
+            (zr-shadowfile-test--save (find-file-noselect file) "Saved")
+            (zr-shadowfile-test--fire (car events))
+            (should-not (file-exists-p target))
+            (should (= (hash-table-count zr-shadowfile--pending) 1))
+            (let ((zr-shadowfile-passphrase-function (lambda (_source _target) "test secret")))
+              (zr-shadowfile-test--save (find-file-noselect file) "Saved again")
+              (zr-shadowfile-test--fire (car events))
+              (should (equal (zr-shadowfile-test--decrypt target "test secret")
+                             (zr-shadowfile-test--bytes file)))
+              (should (zerop (hash-table-count zr-shadowfile--pending))))))))))
+
+(ert-deftest zr-shadowfile-encryption-pending-policy-persists-without-passphrases ()
+  (zr-shadowfile-test--with-state
+    (zr-shadowfile-test--with-gpg nil
+      (let* ((file (expand-file-name "notes.txt")) (target (expand-file-name "copy.gpg"))
+             (zr-shadowfile-passphrase-function (lambda (_source _target) "test secret")))
+        (zr-shadowfile-test--write file "Saved")
+        (setq zr-shadowfile-rules (list (list :source file :destination target :encrypt t)))
+        (zr-shadowfile-queue-file file)
+        (zr-shadowfile-mode -1)
+        (clrhash zr-shadowfile--pending)
+        (setq zr-shadowfile-rules nil)
+        (zr-shadowfile-mode 1)
+        (should (eq (zr-shadowfile--task-encrypt (gethash (cons file target) zr-shadowfile--pending)) t))
+        (should-not (string-match-p "test secret" (zr-shadowfile-test--bytes (zr-shadowfile-test--storage-file))))
+        (should (= (zr-shadowfile-test--copy-files t) 1))
+        (should (equal (zr-shadowfile-test--decrypt target "test secret") "Saved"))
+        (zr-shadowfile-mode -1)
+        (clrhash zr-shadowfile--copied)
+        (setq zr-shadowfile-rules (list (list :source file :destination target :encrypt t)))
+        (zr-shadowfile-mode 1)
+        (should (= (zr-shadowfile-queue-directory (file-name-directory file)) 0))
+        (setf (plist-get (car zr-shadowfile-rules) :encrypt) '("other recipient"))
+        (should (= (zr-shadowfile-queue-directory (file-name-directory file)) 1))
+        (should (equal (zr-shadowfile--task-encrypt (gethash (cons file target) zr-shadowfile--pending))
+                       '("other recipient")))))))
+
+(ert-deftest zr-shadowfile-encryption-backups-preserve-ciphertext-literally ()
+  (zr-shadowfile-test--with-state
+    (zr-shadowfile-test--with-gpg nil
+      (let* ((file (expand-file-name "notes.txt")) (target (expand-file-name "copy.gpg"))
+             (backup '(:dir "_backup" :limit 1))
+             (zr-shadowfile-passphrase-function (lambda (_source _target) "test secret")))
+        (require 'epa-file)
+        (setq zr-shadowfile-rules
+              (list (list :source file :destination target :encrypt t :conflict 'ask :backup backup)))
+        (zr-shadowfile-test--write file "First")
+        (zr-shadowfile-queue-file file)
+        (should (= (zr-shadowfile-test--copy-files t) 1))
+        (let ((previous (zr-shadowfile-test--bytes target)))
+          (zr-shadowfile-test--write file "Second")
+          (zr-shadowfile-queue-file file)
+          (cl-letf (((symbol-function 'epa-file-write-region) (lambda (&rest _) (ert-fail "Ciphertext was encrypted twice"))))
+            (should (= (zr-shadowfile-test--copy-files t) 1)))
+          (let ((versions (zr-shadowfile-test--backups target backup)))
+            (should (= (length versions) 1))
+            (should (equal (zr-shadowfile-test--bytes (car versions)) previous))
+            (should (equal (zr-shadowfile-test--decrypt (car versions) "test secret") "First"))))
+        (should (equal (zr-shadowfile-test--decrypt target "test secret") "Second"))))))
+
+(ert-deftest zr-shadowfile-encryption-cancelling-during-encryption-prevents-publishing ()
+  (dolist (async '(nil t))
+    (zr-shadowfile-test--with-state
+      (let ((file (expand-file-name "notes.txt"))
+            (target (if async "/webdav:example.invalid:/dav/copy.gpg"
+                      (expand-file-name "copy.gpg")))
+            snapshot
+            (make-temporary (symbol-function 'make-temp-file)))
+        (zr-shadowfile-test--write file "Saved")
+        (setq zr-shadowfile-rules (list (list :source file :destination target :encrypt t :async async)))
+        (zr-shadowfile-queue-file file)
+        (cl-letf (((symbol-function 'zr-shadowfile--encrypt-bytes)
+                   (lambda (&rest _)
+                     (zr-shadowfile-cancel t)
+                     "ciphertext"))
+                  ((symbol-function 'make-temp-file)
+                   (lambda (prefix &rest args)
+                     (let ((file (apply make-temporary prefix args)))
+                       (when (equal prefix "zr-shadowfile-encrypted-") (setq snapshot file))
+                       file)))
+                  ((symbol-function 'zr-tramp-webdav-copy-file-async)
+                   (lambda (&rest _) (ert-fail "Cancelled encryption was uploaded"))))
+          (should (= (zr-shadowfile-test--copy-files t) 0)))
+        (should snapshot)
+        (should-not (file-exists-p snapshot))
+        (unless async (should-not (file-exists-p target)))
+        (should (zerop (hash-table-count zr-shadowfile--pending)))))))
+
+(ert-deftest zr-shadowfile-encryption-background-snapshots-are-cleaned ()
+  (dolist (completion '(success failure cancel disable))
+    (zr-shadowfile-test--with-state
+      (zr-shadowfile-test--with-gpg nil
+        (let* ((file (expand-file-name "notes.txt")) (target "/webdav:example.invalid:/dav/copy.gpg")
+               (zr-shadowfile-passphrase-function (lambda (_source _target) "test secret"))
+               snapshot callback cancelled)
+          (zr-shadowfile-test--write file "Saved")
+          (setq zr-shadowfile-rules (list (list :source file :destination target :encrypt t :async t)))
+          (zr-shadowfile-queue-file file)
+          (cl-letf (((symbol-function 'zr-tramp-webdav-copy-file-async)
+                     (lambda (source destination completed &optional _options)
+                       (should (equal destination target))
+                       (setq snapshot source callback completed)
+                       (lambda () (setq cancelled t)))))
+            (let ((batch (zr-shadowfile-copy-files t)))
+              (should-not (zr-shadowfile--batch-done batch))
+              (should (file-exists-p snapshot))
+              (should-not (equal snapshot file))
+              (should (equal (zr-shadowfile-test--decrypt snapshot "test secret") "Saved"))
+              (pcase completion
+                ('success (funcall callback t nil) (should (= (zr-shadowfile-wait batch 5) 1)))
+                ('failure (funcall callback nil '(file-error "Upload failed")) (zr-shadowfile-wait batch 5))
+                ('cancel (zr-shadowfile-cancel t))
+                ('disable (zr-shadowfile-mode -1)))
+              (should-not (file-exists-p snapshot))
+              (should (eq (not (null cancelled)) (not (null (memq completion '(cancel disable))))))
+              (when cancelled (funcall callback t nil))
+              (should (= (hash-table-count zr-shadowfile--pending)
+                         (if (memq completion '(success cancel)) 0 1))))))))))
+
+(ert-deftest zr-shadowfile-encryption-webdav-upload-preserves-encrypted-backups ()
+  (zr-shadowfile-test--with-webdav
+    (zr-shadowfile-test--with-state
+      (zr-shadowfile-test--with-gpg nil
+        (let* ((file (expand-file-name "notes.txt")) (target (concat remote-root "copy.gpg"))
+               (backup (list :dir (expand-file-name "backup/") :limit 1))
+               (zr-shadowfile-passphrase-function (lambda (_source _target) "test secret")))
+          (setq zr-shadowfile-rules
+                (list (list :source file :destination target :encrypt t :async t :conflict 'ask :backup backup)))
+          (zr-shadowfile-test--write file "First")
+          (zr-shadowfile-queue-file file)
+          (should (= (zr-shadowfile-test--copy-files t) 1))
+          (let ((previous (zr-shadowfile-test--bytes target)))
+            (zr-shadowfile-test--write file "Second")
+            (zr-shadowfile-queue-file file)
+            (cl-letf (((symbol-function 'epa-file-write-region) (lambda (&rest _) (ert-fail "Backup was encrypted twice"))))
+              (should (= (zr-shadowfile-test--copy-files t) 1)))
+            (should (equal (mapcar #'zr-shadowfile-test--bytes (zr-shadowfile-test--backups target backup))
+                           (list previous))))
+          (should (equal (zr-shadowfile-test--decrypt target "test secret") "Second")))))))
+
+(ert-deftest zr-shadowfile-encryption-remote-source-uses-a-local-snapshot ()
+  (zr-shadowfile-test--with-webdav
+    (zr-shadowfile-test--with-state
+      (zr-shadowfile-test--with-gpg nil
+        (let* ((file (concat remote-root "notes.txt")) (target (expand-file-name "copy.gpg"))
+               (zr-shadowfile-passphrase-function (lambda (_source _target) "test secret")))
+          (zr-shadowfile-test--write file "Remote contents")
+          (setq zr-shadowfile-rules (list (list :source file :destination target :encrypt t :async t)))
+          (zr-shadowfile-queue-file file)
+          (should-not (zr-shadowfile--async-copy-p (cons file target)))
+          (should (= (zr-shadowfile-test--copy-files t) 1))
+          (should (equal (zr-shadowfile-test--decrypt target "test secret") "Remote contents"))
+          (should (equal (zr-shadowfile-test--bytes file) "Remote contents")))))))
 
 (provide 'zr-shadowfile-test)
 ;;; zr-shadowfile-test.el ends here

@@ -39,11 +39,14 @@
 ;; Rules with `:conflict ask' protect externally changed destinations;
 ;; `:backup (:dir "_backup" :limit 10 :within "1w")' saves their old bytes.
 ;; Backup count and age policies retain their union, separately per file.
+;; `:encrypt ("KEY-ID")' encrypts copies for GPG recipients; `:encrypt t'
+;; uses a passphrase.  Directory copies append .gpg to destination filenames.
 ;; Loading this library does not enable copying or alter built-in shadowfile.
 
 ;;; Code:
 
 (require 'cl-lib)
+(require 'epg)
 (require 'multisession)
 (require 'project)
 
@@ -70,6 +73,19 @@ successful save, restarting the delay after each save; zero starts without
 delay.  Automatic copies need no per-file confirmation.  Explicit copying
 and exit copying bypass the delay.  Other transports remain synchronous.
 Manually queuing existing files does not start automatic copies.
+
+:encrypt nil (the default) copies saved bytes without encryption.
+:encrypt (\"KEY-ID\" ...) encrypts with GPG for the specified public keys.
+Each identifier must match exactly one key; fingerprints are recommended.
+:encrypt t uses symmetric GPG encryption, obtaining a passphrase from
+`zr-shadowfile-passphrase-function' or prompting on manual copies.
+Automatic copies never prompt for a passphrase.  Directory rules append
+.gpg to each target filename; file rules use the exact destination path.
+Encryption reads saved disk bytes, leaving the source unchanged.  Local
+sources support background WebDAV uploads; encrypted remote sources use
+synchronous reads.  Encryption itself is synchronous.  Backups preserve
+the old destination bytes, including ciphertext, without reencrypting them.
+Changing recipients queues an unchanged source on the next scan.
 
 :conflict overwrite (the default) allows replacing changed destinations.
 :conflict ask checks against this machine's last successful destination
@@ -119,6 +135,7 @@ Another save or queue request uses the matching rule's current policies."
   :type '(repeat (plist :options
                        ((:source file) (:destination file)
                         (:async (choice (const nil) (const t) number))
+                        (:encrypt (choice (const nil) (const t) (repeat string)))
                         (:conflict (choice (const overwrite) (const ask)))
                         (:backup (choice (const nil)
                                          (plist :options ((:dir directory)
@@ -128,6 +145,16 @@ Another save or queue request uses the matching rule's current policies."
                         (:project-only boolean)
                         (:include (choice (const nil) regexp))
                         (:exclude (choice (const nil) regexp)))))
+  :group 'zr-shadowfile)
+
+(defcustom zr-shadowfile-passphrase-function nil
+  "Function returning a passphrase for symmetric copies, or nil to prompt.
+Called with the source and destination filenames.  Return a nonempty string;
+the function must not prompt, so it also works for automatic copying.
+For example, retrieve a secret from `auth-source'.  Passphrases are never
+stored in copy rules or persisted state.  When nil, manual copies prompt
+with confirmation, and automatic copies remain pending."
+  :type '(choice (const nil) function)
   :group 'zr-shadowfile)
 
 (defcustom zr-shadowfile-persist-state t
@@ -170,7 +197,7 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
 (defvar zr-shadowfile--pending (make-hash-table :test #'equal)
   "Pending task records, keyed by (SOURCE . DESTINATION).")
 (defvar zr-shadowfile--copied (make-hash-table :test #'equal)
-  "Successful source fingerprints, keyed by (SOURCE . DESTINATION).")
+  "Successful (FINGERPRINT . ENCRYPT) values, keyed by (SOURCE . DESTINATION).")
 (defvar zr-shadowfile--versions (make-hash-table :test #'equal)
   "Successfully written destination versions, keyed by (SOURCE . DESTINATION).")
 (defvar zr-shadowfile--backup-directories (make-hash-table :test #'equal)
@@ -185,11 +212,11 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
   "Project file indices reused during one queue operation or directory scan.")
 
 (cl-defstruct (zr-shadowfile--task (:constructor zr-shadowfile--make-task))
-  revision async deadline fingerprint (conflict 'overwrite) backup
+  revision async deadline fingerprint (conflict 'overwrite) backup encrypt
   timer timer-token ready buffer)
 
 (cl-defstruct (zr-shadowfile--batch (:constructor zr-shadowfile--make-batch))
-  copies tasks buffer job cancel timer failed (copied 0) done)
+  copies tasks buffer job cancel snapshot timer failed (copied 0) done)
 
 (defun zr-shadowfile--expand-path (path)
   "Expand PATH independently of a remote buffer's default directory."
@@ -230,6 +257,13 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
   (or (memq value '(nil t))
       (and (numberp value) (>= value 0) (<= value most-positive-fixnum))))
 
+(defun zr-shadowfile--encrypt-value-p (value)
+  "Whether VALUE disables encryption, selects a passphrase, or lists keys."
+  (or (memq value '(nil t))
+      (and (consp value) (proper-list-p value)
+           (cl-every (lambda (key) (and (stringp key) (not (string-empty-p key))))
+                     value))))
+
 (defun zr-shadowfile--backup-duration (value)
   "Return duration VALUE in seconds, or nil if invalid."
   (when (and (stringp value)
@@ -266,7 +300,8 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
      (let (keys)
        (cl-loop for (key value) on rule by #'cddr do
                 (unless (and (memq key '(:source :destination :async :queue-on-enable
-                                        :project-only :include :exclude :conflict :backup))
+                                        :project-only :include :exclude :conflict :backup
+                                        :encrypt))
                              (not (memq key keys)))
                   (user-error "Invalid or repeated copy rule option: %S" key))
                 (push key keys)
@@ -280,6 +315,9 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
                  ((eq key :backup)
                   (unless (zr-shadowfile--backup-value-p value)
                     (user-error "Invalid copy rule :backup: %S" value)))
+                 ((eq key :encrypt)
+                  (unless (zr-shadowfile--encrypt-value-p value)
+                    (user-error "Copy rule :encrypt must be nil, t, or a list of key identifiers")))
                  ((memq key '(:project-only :queue-on-enable))
                   (unless (memq value '(nil t))
                     (user-error "Copy rule %S must be nil or t" key)))
@@ -307,6 +345,7 @@ questions.  HTTP requests also honor the WebDAV transport's own timeout."
              :async (plist-get rule :async)
              :conflict (or (plist-get rule :conflict) 'overwrite)
              :backup (copy-sequence (plist-get rule :backup))
+             :encrypt (copy-tree (plist-get rule :encrypt))
              :queue-on-enable (plist-get rule :queue-on-enable)
              :project-only (plist-get rule :project-only)
              :include (plist-get rule :include) :exclude (plist-get rule :exclude))))
@@ -397,7 +436,8 @@ Reuse the first listing obtained for each project during a scan."
                            (zr-shadowfile--task-deadline task)
                            (zr-shadowfile--task-fingerprint task)
                            (zr-shadowfile--task-conflict task)
-                           (zr-shadowfile--task-backup task)) records))
+                           (zr-shadowfile--task-backup task)
+                           (zr-shadowfile--task-encrypt task)) records))
              zr-shadowfile--pending)
     records))
 
@@ -427,7 +467,7 @@ Reuse the first listing obtained for each project during a scan."
         (setq state (list :pending
                           (mapcar (lambda (record)
                                     (if (and (proper-list-p record) (= (length record) 5))
-                                        (append record '(overwrite nil)) record))
+                                        (append record '(overwrite nil nil)) record))
                                   (plist-get state :pending))
                           :copied (plist-get state :copied) :versions nil)
               zr-shadowfile--state-dirty t))
@@ -440,7 +480,7 @@ Reuse the first listing obtained for each project during a scan."
             (versions (plist-get state :versions)))
         (unless (and (proper-list-p copies)
                      (cl-every (lambda (record)
-                                 (and (proper-list-p record) (= (length record) 7)
+                                 (and (proper-list-p record) (= (length record) 8)
                                       (stringp (nth 0 record)) (stringp (nth 1 record))
                                       (file-name-absolute-p (nth 0 record))
                                       (file-name-absolute-p (nth 1 record))
@@ -452,15 +492,17 @@ Reuse the first listing obtained for each project during a scan."
                                       (or (null (nth 4 record))
                                           (zr-shadowfile--fingerprint-p (nth 4 record)))
                                       (memq (nth 5 record) '(ask overwrite))
-                                      (zr-shadowfile--backup-value-p (nth 6 record))))
+                                      (zr-shadowfile--backup-value-p (nth 6 record))
+                                      (zr-shadowfile--encrypt-value-p (nth 7 record))))
                                copies)
                      (proper-list-p copied)
                      (cl-every (lambda (record)
-                                 (and (proper-list-p record) (= (length record) 3)
+                                 (and (proper-list-p record) (= (length record) 4)
                                       (stringp (nth 0 record)) (stringp (nth 1 record))
                                       (file-name-absolute-p (nth 0 record))
                                       (file-name-absolute-p (nth 1 record))
-                                      (zr-shadowfile--fingerprint-p (nth 2 record))))
+                                      (zr-shadowfile--fingerprint-p (nth 2 record))
+                                      (zr-shadowfile--encrypt-value-p (nth 3 record))))
                                copied)
                      (proper-list-p versions)
                      (cl-every
@@ -473,20 +515,20 @@ Reuse the first listing obtained for each project during a scan."
                       versions))
           (user-error "Invalid shadow copy state"))
         (dolist (record copies)
-          (pcase-let ((`(,source ,destination ,async ,deadline ,fingerprint ,conflict ,backup)
+          (pcase-let ((`(,source ,destination ,async ,deadline ,fingerprint ,conflict ,backup ,encrypt)
                        record))
             (let ((pair (cons source destination)))
               (unless (gethash pair zr-shadowfile--pending)
                 (puthash pair (zr-shadowfile--make-task
                                :revision (cl-incf zr-shadowfile--revision)
                                :async async :deadline deadline :fingerprint fingerprint
-                               :conflict conflict :backup backup)
+                               :conflict conflict :backup backup :encrypt encrypt)
                          zr-shadowfile--pending)))))
         (dolist (record copied)
-          (pcase-let ((`(,source ,destination ,fingerprint) record))
+          (pcase-let ((`(,source ,destination ,fingerprint ,encrypt) record))
             (let ((pair (cons source destination)))
               (unless (gethash pair zr-shadowfile--copied)
-                (puthash pair fingerprint zr-shadowfile--copied)))))
+                (puthash pair (cons fingerprint encrypt) zr-shadowfile--copied)))))
         (dolist (record versions)
           (pcase-let ((`(,source ,destination ,version) record))
             (let ((pair (cons source destination)))
@@ -498,8 +540,8 @@ Reuse the first listing obtained for each project during a scan."
   (when zr-shadowfile--state
     (let ((multisession-directory zr-shadowfile--state-directory)
           copied versions)
-      (maphash (lambda (pair fingerprint)
-                 (push (list (car pair) (cdr pair) fingerprint) copied))
+      (maphash (lambda (pair version)
+                 (push (list (car pair) (cdr pair) (car version) (cdr version)) copied))
                zr-shadowfile--copied)
       (maphash (lambda (pair version)
                  (push (list (car pair) (cdr pair) version) versions))
@@ -561,11 +603,12 @@ Reuse the first listing obtained for each project during a scan."
           (error (message "Cannot start automatic copy: %s" (error-message-string err))))))))
 
 (defun zr-shadowfile--enqueue (file destination &optional async changed force fingerprint
-                                   conflict backup)
+                                   conflict backup encrypt)
   "Queue FILE to DESTINATION, returning 1 for a new task or 0 for a duplicate.
 ASYNC sets the copy policy.  CHANGED resets its save delay.  FORCE or CHANGED
 queues even a successfully copied version.  FINGERPRINT identifies FILE's
-observed version; otherwise inspect local files without connecting remotely."
+observed version; otherwise inspect local files without connecting remotely.
+CONFLICT, BACKUP and ENCRYPT specify the task's destination policies."
   (let* ((conflict (or conflict 'overwrite))
          (pair (cons file destination))
          (existing (gethash pair zr-shadowfile--pending))
@@ -579,14 +622,17 @@ observed version; otherwise inspect local files without connecting remotely."
                  (and (equal fingerprint (zr-shadowfile--task-fingerprint task))
                       (equal async (zr-shadowfile--task-async task))
                       (eq conflict (zr-shadowfile--task-conflict task))
-                      (equal backup (zr-shadowfile--task-backup task)))
-               (equal fingerprint (gethash pair zr-shadowfile--copied))))
+                      (equal backup (zr-shadowfile--task-backup task))
+                      (equal encrypt (zr-shadowfile--task-encrypt task)))
+               (equal (cons fingerprint encrypt) (gethash pair zr-shadowfile--copied))))
         0
       (zr-shadowfile--cancel-task-timer task)
       (unless (and (eq conflict (zr-shadowfile--task-conflict task))
-                   (equal backup (zr-shadowfile--task-backup task)))
+                   (equal backup (zr-shadowfile--task-backup task))
+                   (equal encrypt (zr-shadowfile--task-encrypt task)))
         (setf (zr-shadowfile--task-conflict task) conflict
-              (zr-shadowfile--task-backup task) (copy-sequence backup))
+              (zr-shadowfile--task-backup task) (copy-sequence backup)
+              (zr-shadowfile--task-encrypt task) (copy-tree encrypt))
         (setq zr-shadowfile--state-dirty t))
       (unless (equal async (zr-shadowfile--task-async task))
         (setf (zr-shadowfile--task-async task) async
@@ -633,10 +679,13 @@ FORCE queues successfully copied versions as well."
                            (gethash (zr-shadowfile--file-name-key file) files)))))
           (let ((target (if (eq (plist-get rule :type) 'file)
                             (plist-get rule :destination)
-                          (expand-file-name relative (plist-get rule :destination)))))
+                          (expand-file-name
+                           (if (plist-get rule :encrypt) (concat relative ".gpg") relative)
+                           (plist-get rule :destination)))))
             (zr-shadowfile--enqueue
              file target (plist-get rule :async) changed force (zr-shadowfile--fingerprint file)
-             (plist-get rule :conflict) (zr-shadowfile--rule-backup rule target))))))
+             (plist-get rule :conflict) (zr-shadowfile--rule-backup rule target)
+             (plist-get rule :encrypt))))))
     (- (hash-table-count zr-shadowfile--pending) before)))
 
 (defun zr-shadowfile--after-save ()
@@ -797,6 +846,7 @@ Keep tasks and successful versions when checking a source signals an error."
   "Whether PAIR requests and supports background copying."
   (when-let* ((task (gethash pair zr-shadowfile--pending)))
     (and (zr-shadowfile--task-async task) (zr-shadowfile--webdav-copy-p pair)
+         (not (and (zr-shadowfile--task-encrypt task) (file-remote-p (car pair))))
          (or (not (zr-shadowfile--task-backup task))
              (let ((method (file-remote-p (zr-shadowfile--backup-directory
                                           pair (zr-shadowfile--task-backup task)) 'method)))
@@ -945,7 +995,8 @@ The count and age policies retain their union; unrelated names are ignored."
 (defun zr-shadowfile--copy-options (pair task automatic result)
   "Build protected WebDAV copy options for TASK and RESULT callback."
   (when (or (eq (zr-shadowfile--task-conflict task) 'ask)
-            (zr-shadowfile--task-backup task))
+            (zr-shadowfile--task-backup task)
+            (zr-shadowfile--task-encrypt task))
     (let* ((task (copy-zr-shadowfile--task task))
            (backup (zr-shadowfile--task-backup task)))
       (list :check-function (lambda (version digest)
@@ -965,6 +1016,74 @@ The count and age policies retain their union; unrelated names are ignored."
         (cons (list :sha256 (secure-hash 'sha256 (current-buffer))) (buffer-string)))
     (file-missing (cons 'missing nil))))
 
+(defun zr-shadowfile--write-bytes (bytes file &optional mustbenew)
+  "Write BYTES to FILE literally, optionally requiring MUSTBENEW.
+Preserve TRAMP handling while bypassing encryption and compression handlers."
+  (let ((coding-system-for-write 'no-conversion)
+        (inhibit-file-name-operation 'write-region)
+        (inhibit-file-name-handlers
+         (append '(epa-file-handler jka-compr-handler)
+                 (when (eq inhibit-file-name-operation 'write-region)
+                   inhibit-file-name-handlers)))
+        (write-region-annotate-functions nil)
+        (write-region-post-annotation-function nil)
+        (create-lockfiles nil))
+    (write-region bytes nil file nil 'silent nil mustbenew)))
+
+(defun zr-shadowfile--encrypt-bytes (bytes encrypt pair automatic)
+  "Encrypt BYTES for ENCRYPT under PAIR's AUTOMATIC copy policy."
+  (let ((context (epg-make-context 'OpenPGP))
+        keys passphrase)
+    (unwind-protect
+        (progn
+          (if (eq encrypt t)
+              (progn
+                (setq passphrase
+                      (let ((value
+                             (cond
+                              (zr-shadowfile-passphrase-function
+                               (funcall zr-shadowfile-passphrase-function (car pair) (cdr pair)))
+                              (automatic
+                               (user-error "Automatic encryption needs zr-shadowfile-passphrase-function"))
+                              (t (read-passwd (format "Encrypt copy of %s: " (car pair)) t)))))
+                        (unless (and (stringp value) (not (string-empty-p value))
+                                     (not (string-match-p "[\r\n]" value)))
+                          (user-error "Encryption requires a nonempty, single-line passphrase"))
+                        (copy-sequence value)))
+                (setf (epg-context-pinentry-mode context) 'loopback)
+                (epg-context-set-passphrase-callback
+                 context (lambda (_context _key _data) (copy-sequence passphrase))))
+            (dolist (identifier encrypt)
+              (let ((matches (epg-list-keys context identifier)))
+                (unless (= (length matches) 1)
+                  (user-error "Encryption recipient must match exactly one public key: %s" identifier))
+                (push (car matches) keys))))
+          (epg-encrypt-string context bytes (nreverse keys) nil t))
+      (when passphrase (clear-string passphrase)))))
+
+(defun zr-shadowfile--encrypted-snapshot (pair task automatic)
+  "Create a local ciphertext snapshot of PAIR for TASK and AUTOMATIC.
+The caller must delete the returned file after transferring or cancelling it."
+  (let* ((bytes (with-temp-buffer
+                  (set-buffer-multibyte nil)
+                  (insert-file-contents-literally (car pair))
+                  (zr-shadowfile--encrypt-bytes
+                   (buffer-string) (zr-shadowfile--task-encrypt task) pair automatic)))
+         (snapshot (make-temp-file "zr-shadowfile-encrypted-"))
+         complete)
+    (unwind-protect
+        (progn
+          (zr-shadowfile--write-bytes bytes snapshot)
+          (setq complete t)
+          snapshot)
+      (unless complete (delete-file snapshot)))))
+
+(defun zr-shadowfile--delete-snapshot (batch)
+  "Delete BATCH's ciphertext snapshot after completion or cancellation."
+  (when-let* ((snapshot (zr-shadowfile--batch-snapshot batch)))
+    (setf (zr-shadowfile--batch-snapshot batch) nil)
+    (when (file-exists-p snapshot) (delete-file snapshot))))
+
 (defun zr-shadowfile--queue-copy (batch pair)
   "Add PAIR to BATCH unless its current revision is already requested."
   (when-let* ((task (gethash pair zr-shadowfile--pending)))
@@ -980,61 +1099,74 @@ The count and age policies retain their union; unrelated names are ignored."
 
 (defun zr-shadowfile--copy-file (pair)
   "Synchronously copy PAIR's saved bytes, returning its protected version."
-  (let* ((task (gethash pair zr-shadowfile--pending))
+  (let* ((task (copy-zr-shadowfile--task (gethash pair zr-shadowfile--pending)))
          (automatic zr-shadowfile--copy-automatic)
+         (encrypted (zr-shadowfile--task-encrypt task))
+         (source (unless encrypted (car pair)))
+         (batch zr-shadowfile--batch)
+         (job (when batch (zr-shadowfile--batch-job batch)))
          version
          (options (zr-shadowfile--copy-options pair task automatic
-                                              (lambda (result) (setq version result)))))
-    (cond
-     ((not options)
-      (make-directory (file-name-directory (cdr pair)) t)
-      (copy-file (car pair) (cdr pair) t)
-      nil)
-     ((and (zr-shadowfile--webdav-copy-p pair)
-           (or (not (zr-shadowfile--task-backup task))
-               (let ((method (file-remote-p (plist-get options :backup-file) 'method)))
-                 (or (null method) (member method '("webdav" "webdavs"))))))
-      (require 'zr-tramp-webdav)
-      (let (done failure cancel)
-        (unwind-protect
-            (progn
-              (setq cancel (zr-tramp-webdav-copy-file-async
-                            (car pair) (cdr pair)
-                            (lambda (_success error) (setq done t failure error)) options))
-              (while (not done) (accept-process-output nil 0.05))
-              (when failure (signal (car failure) (cdr failure)))
-              version)
-          (unless done (when cancel (funcall cancel))))))
-     (t
-      (let ((snapshot (make-temp-file "zr-shadowfile-")))
-        (unwind-protect
-            (progn
-              (copy-file (car pair) snapshot t)
-              (let* ((source (zr-shadowfile--read-target snapshot))
-                     (target (zr-shadowfile--read-target (cdr pair)))
-                     (decision (zr-shadowfile--check-target
-                                pair task automatic (car target)
-                                (plist-get (car source) :sha256)))
-                     (backup (zr-shadowfile--task-backup task)))
-                (unless (eq decision 'skip)
-                  (when (and backup (not (eq (car target) 'missing)))
-                    (let ((file (plist-get options :backup-file))
-                          (coding-system-for-write 'no-conversion))
-                      (make-directory (file-name-directory file) t)
-                      (write-region (cdr target) nil file nil 'silent nil 'excl)))
-                  (unless (zr-shadowfile--same-version-p
-                           (car target) (car (zr-shadowfile--read-target (cdr pair))))
-                    (signal 'file-error (list "Destination changed during backup" (cdr pair))))
-                  (make-directory (file-name-directory (cdr pair)) t)
-                  (copy-file snapshot (cdr pair) (not (eq (car target) 'missing)))
-                  (when (and backup (not (eq (car target) 'missing)))
-                    (zr-shadowfile--prune-backups pair backup)))
-                (car source)))
-          (delete-file snapshot)))))))
+                                               (lambda (result) (setq version result)))))
+    (unwind-protect
+        (progn
+          (when encrypted
+            (setq source (zr-shadowfile--encrypted-snapshot pair task automatic))
+            (when (and batch
+                       (not (and (eq batch zr-shadowfile--batch)
+                                 (eq job (zr-shadowfile--batch-job batch)))))
+              (signal 'file-error '("Copy cancelled during encryption"))))
+          (cond
+           ((not options)
+            (make-directory (file-name-directory (cdr pair)) t)
+            (copy-file source (cdr pair) t)
+            nil)
+           ((and (zr-shadowfile--webdav-copy-p (cons source (cdr pair)))
+                 (or (not (zr-shadowfile--task-backup task))
+                     (let ((method (file-remote-p (plist-get options :backup-file) 'method)))
+                       (or (null method) (member method '("webdav" "webdavs"))))))
+            (require 'zr-tramp-webdav)
+            (let (done failure cancel)
+              (unwind-protect
+                  (progn
+                    (setq cancel (zr-tramp-webdav-copy-file-async
+                                  source (cdr pair)
+                                  (lambda (_success error) (setq done t failure error)) options))
+                    (while (not done) (accept-process-output nil 0.05))
+                    (when failure (signal (car failure) (cdr failure)))
+                    version)
+                (unless done (when cancel (funcall cancel))))))
+           (t
+            (let ((snapshot (if encrypted source (make-temp-file "zr-shadowfile-"))))
+              (unwind-protect
+                  (progn
+                    (unless encrypted (copy-file source snapshot t))
+                    (let* ((source (zr-shadowfile--read-target snapshot))
+                           (target (zr-shadowfile--read-target (cdr pair)))
+                           (decision (zr-shadowfile--check-target
+                                      pair task automatic (car target)
+                                      (plist-get (car source) :sha256)))
+                           (backup (zr-shadowfile--task-backup task)))
+                      (unless (eq decision 'skip)
+                        (when (and backup (not (eq (car target) 'missing)))
+                          (let ((file (plist-get options :backup-file)))
+                            (make-directory (file-name-directory file) t)
+                            (zr-shadowfile--write-bytes (cdr target) file 'excl)))
+                        (unless (zr-shadowfile--same-version-p
+                                 (car target) (car (zr-shadowfile--read-target (cdr pair))))
+                          (signal 'file-error (list "Destination changed during backup" (cdr pair))))
+                        (make-directory (file-name-directory (cdr pair)) t)
+                        (copy-file snapshot (cdr pair) (not (eq (car target) 'missing)))
+                        (when (and backup (not (eq (car target) 'missing)))
+                          (zr-shadowfile--prune-backups pair backup)))
+                      (car source)))
+                (unless encrypted (delete-file snapshot)))))))
+      (when (and encrypted source) (delete-file source)))))
 
-(defun zr-shadowfile--record-success (pair revision fingerprint automatic)
+(defun zr-shadowfile--record-success (pair revision fingerprint automatic encrypt)
   "Record PAIR's copied FINGERPRINT and retain any newer source version.
 REVISION identifies the completed task.  AUTOMATIC preserves its save delay.
+ENCRYPT records the encryption policy used by the completed copy.
 Return non-nil when the batch can continue without retrying a failed check."
   (setq zr-shadowfile--state-dirty t)
   (if (not fingerprint)
@@ -1044,7 +1176,7 @@ Return non-nil when the batch can continue without retrying a failed check."
         (remhash pair zr-shadowfile--copied)
         (zr-shadowfile--discard pair revision)
         t)
-    (puthash pair fingerprint zr-shadowfile--copied)
+    (puthash pair (cons fingerprint (copy-tree encrypt)) zr-shadowfile--copied)
     (condition-case err
         (let ((current (zr-shadowfile--fingerprint (car pair)))
               (task (gethash pair zr-shadowfile--pending)))
@@ -1059,7 +1191,8 @@ Return non-nil when the batch can continue without retrying a failed check."
               (zr-shadowfile--enqueue (car pair) (cdr pair)
                                       (zr-shadowfile--task-async task) automatic t current
                                       (zr-shadowfile--task-conflict task)
-                                      (zr-shadowfile--task-backup task))
+                                      (zr-shadowfile--task-backup task)
+                                      (zr-shadowfile--task-encrypt task))
               (setf (zr-shadowfile--task-buffer task) buffer)))
            (t (zr-shadowfile--discard pair revision)))
           t)
@@ -1067,12 +1200,13 @@ Return non-nil when the batch can continue without retrying a failed check."
                       (car pair) (error-message-string err))
              nil))))
 
-(defun zr-shadowfile--complete-copy (batch job success error &optional automatic fingerprint version)
+(defun zr-shadowfile--complete-copy (batch job success error &optional automatic fingerprint version encrypt)
   "Record JOB's SUCCESS or ERROR only while it belongs to active BATCH."
   (when (and (eq batch zr-shadowfile--batch)
              (eq job (zr-shadowfile--batch-job batch)))
     (setf (zr-shadowfile--batch-job batch) nil
           (zr-shadowfile--batch-cancel batch) nil)
+    (zr-shadowfile--delete-snapshot batch)
     (let* ((pair (car job))
            (revision (cdr job))
            (missing
@@ -1088,7 +1222,7 @@ Return non-nil when the batch can continue without retrying a failed check."
       (cond
        ((or success missing)
         (when (if success
-                  (zr-shadowfile--record-success pair revision fingerprint automatic)
+                  (zr-shadowfile--record-success pair revision fingerprint automatic encrypt)
                 (zr-shadowfile--discard pair revision)
                 t)
           ;; An approved target changed during copying needs another pass.
@@ -1132,6 +1266,7 @@ Return non-nil when the batch can continue without retrying a failed check."
                            (<= (zr-shadowfile--task-deadline task) (float-time))))
               (let ((job (cons pair (zr-shadowfile--task-revision task)))
                     (automatic (not (null (zr-shadowfile--task-deadline task))))
+                    (policy (copy-zr-shadowfile--task task))
                     fingerprint)
                 (setf (zr-shadowfile--batch-job batch) job)
                 (condition-case err
@@ -1149,9 +1284,16 @@ Return non-nil when the batch can continue without retrying a failed check."
                       (if (zr-shadowfile--async-copy-p pair)
                           (progn
                             (require 'zr-tramp-webdav)
+                            (when (zr-shadowfile--task-encrypt policy)
+                              (let ((snapshot (zr-shadowfile--encrypted-snapshot pair policy automatic)))
+                                (unless (and (eq batch zr-shadowfile--batch)
+                                             (eq job (zr-shadowfile--batch-job batch)))
+                                  (delete-file snapshot)
+                                  (signal 'file-error '("Copy cancelled during encryption")))
+                                (setf (zr-shadowfile--batch-snapshot batch) snapshot)))
                             (let* (version
                                    (options (zr-shadowfile--copy-options
-                                             pair task automatic
+                                             pair policy automatic
                                              (lambda (result) (setq version result))))
                                    (cancel
                                     (with-current-buffer
@@ -1161,10 +1303,12 @@ Return non-nil when the batch can continue without retrying a failed check."
                                                (zr-shadowfile--batch-buffer batch))
                                               (t (current-buffer)))
                                       (apply #'zr-tramp-webdav-copy-file-async
-                                             (car pair) (cdr pair)
+                                             (or (zr-shadowfile--batch-snapshot batch) (car pair))
+                                             (cdr pair)
                                              (lambda (success error)
                                                (zr-shadowfile--complete-copy
-                                                batch job success error automatic fingerprint version)
+                                                batch job success error automatic fingerprint version
+                                                (zr-shadowfile--task-encrypt policy))
                                                (zr-shadowfile--schedule-next batch))
                                              (when options (list options))))))
                               (when (eq job (zr-shadowfile--batch-job batch))
@@ -1172,7 +1316,7 @@ Return non-nil when the batch can continue without retrying a failed check."
                         (let* ((zr-shadowfile--copy-automatic automatic)
                                (version (zr-shadowfile--copy-file pair)))
                           (zr-shadowfile--complete-copy batch job t nil automatic fingerprint
-                                                        version))))
+                                                        version (zr-shadowfile--task-encrypt policy)))))
                   (error (zr-shadowfile--complete-copy batch job nil err automatic)))))))
       (quit (zr-shadowfile--stop-batch) (signal (car err) (cdr err))))
     (when (and (eq batch zr-shadowfile--batch)
@@ -1194,6 +1338,7 @@ Return non-nil when the batch can continue without retrying a failed check."
           (zr-shadowfile--batch-job batch) nil)
     (when-let* ((timer (zr-shadowfile--batch-timer batch))) (cancel-timer timer))
     (when-let* ((cancel (zr-shadowfile--batch-cancel batch))) (funcall cancel))
+    (zr-shadowfile--delete-snapshot batch)
     (setf (zr-shadowfile--batch-timer batch) nil
           (zr-shadowfile--batch-cancel batch) nil)))
 
@@ -1295,7 +1440,8 @@ With a prefix argument ALL, cancel every pending copy."
                (let ((cancel (zr-shadowfile--batch-cancel batch)))
                  (setf (zr-shadowfile--batch-job batch) nil
                        (zr-shadowfile--batch-cancel batch) nil)
-                 (when cancel (funcall cancel))))
+                 (when cancel (funcall cancel))
+                 (zr-shadowfile--delete-snapshot batch)))
              (zr-shadowfile--schedule-next batch))
            (cl-incf cancelled) t)
          (zr-shadowfile--pending-copies) '("copy" "copies" "cancel"))

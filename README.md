@@ -114,6 +114,35 @@ Windows 盘符、UNC 路径以及 TRAMP 远程路径。例如将 Windows 的 `~/
                :destination "/webdavs:xxxx@app.koofr.net:/dav/Koofr/notes-backup.org"))
 ```
 
+规则可用 `:encrypt` 将副本保存为 GPG 密文，源文件保持不变。需要安装 GnuPG，
+通过 Emacs 自带的 EasyPG 加密。例如使用已导入的公钥：
+
+```elisp
+(add-to-list 'zr-shadowfile-rules
+             '(:source "~/org/"
+               :destination "/webdavs:xxxx@app.koofr.net:/dav/Koofr/encrypted-org/"
+               :encrypt ("完整公钥指纹")
+               :async 3))
+```
+
+`:encrypt` 默认省略或为 `nil`，按原始字节复制；非空字符串列表指定收件人公钥，
+每个标识必须唯一匹配一把公钥，建议使用完整指纹。设为 `t` 时使用口令加密，
+手动复制会询问并确认口令。可设置 `zr-shadowfile-passphrase-function`，由函数
+接收源文件和目标文件名并返回口令，例如从 `auth-source` 读取；该函数不得询问。
+自动复制不会弹出口令提示，没有口令提供函数时保留待办，之后可手动复制。
+规则和持久化状态不保存口令。
+
+目录规则为目标文件名追加 `.gpg`，例如 `nested/notes.org` 保存到
+`nested/notes.org.gpg`；单文件规则严格使用指定的目标名，建议填写
+`notes.org.gpg`。可以直接在 Emacs 中打开 `.gpg` 副本解密，也可使用 GnuPG。
+加密读取磁盘上已保存的字节，支持二进制文件；目录结构和文件名仍可见。
+已有加密源文件也按其磁盘字节处理，未设置 `:encrypt` 时直接复制原密文。
+
+加密过程同步执行，本地源生成密文快照后仍可后台上传到 WebDAV；远程源先同步
+读取并加密，再复制。完成、失败或取消后清理密文快照。加密失败不覆盖目标，
+保留待办供重试。冲突检测和覆盖前备份照常生效，备份保存旧目标的原始字节，
+不再次加密。改变收件人或启停加密后，下次扫描会重新加入未变化的源文件。
+
 首次执行 `M-x zr-shadowfile-queue-directory RET ~/org/ RET`，再用
 `C-x 4 s` 或 `zr-shadowfile-copy-files` 复制；`C-u C-x 4 s` 执行所有待复制项，
 不再询问。以后重新扫描目录时，会比较源文件的修改时间和大小，只将新增或
@@ -220,7 +249,7 @@ Windows 的主机名统一使用小写。启用时固定状态和锁所用的主
 同一份状态只允许一个 Emacs 写入，停用或退出时释放锁。将
 `zr-shadowfile-persist-state` 设为 `nil` 可只保存在内存中；未加载 init 文件时，
 multisession 也只使用内存。扫描跳过自己的 multisession 存储目录。
-待办保存具体路径、`:async`、`:conflict`、`:backup` 设置、延迟截止时间和源文件版本，下次启用模式时
+待办保存具体路径、`:async`、`:encrypt`、`:conflict`、`:backup` 设置、延迟截止时间和源文件版本，下次启用模式时
 恢复剩余倒计时。重复扫描未变化的待办不会更新任务版本或重置其计时器。
 自动复制失败后留在队列中，可手动重试；再次保存会重新安排复制。
 本地源在复制期间被外部修改时，也会保留新版本的待办；数值 `:async` 规则

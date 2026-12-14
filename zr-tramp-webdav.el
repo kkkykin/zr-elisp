@@ -194,14 +194,14 @@ project discovery must use cached metadata.")
     (insert-file-contents-literally file)
     (buffer-string)))
 
-(defun zr-tramp-webdav--write-bytes (data file)
-  "Write byte string DATA to local FILE without conversion."
+(defun zr-tramp-webdav--write-bytes (data file &optional mustbenew)
+  "Write byte string DATA to local FILE literally, respecting MUSTBENEW."
   (let ((coding-system-for-write 'no-conversion)
         (file-name-handler-alist nil)
         (write-region-annotate-functions nil)
         (write-region-post-annotation-function nil)
         (create-lockfiles nil))
-    (write-region data nil file nil 'silent)))
+    (write-region data nil file nil 'silent nil mustbenew)))
 
 (defun zr-tramp-webdav--request (file method &optional headers data)
   "Send a WebDAV METHOD request for FILE with HEADERS and DATA.
@@ -1112,8 +1112,7 @@ remote transfers and backup maintenance remain asynchronous."
                                 '(("Content-Type" . "application/octet-stream")
                                   ("If-None-Match" . "*")) data)))
                (make-directory (file-name-directory backup-file) t)
-               (let ((coding-system-for-write 'no-conversion))
-                 (write-region data nil backup-file nil 'silent nil 'excl))
+               (zr-tramp-webdav--write-bytes data backup-file 'excl)
                (setq backed-up t)
                (funcall continuation))))
          (mkdir (directory continuation &optional retried)
