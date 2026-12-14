@@ -964,19 +964,45 @@ DIRECTORY permits replacing an empty directory.  Return overwrite consent."
        nil (not overwrite))
     (zr-tramp-webdav--flush newname)))
 
-(defun zr-tramp-webdav-copy-file-async (file newname callback)
+(defun zr-tramp-webdav--copy-version (response data)
+  "Return validators and the digest of DATA written or read in RESPONSE."
+  (let* ((entry (zr-tramp-webdav--response-entry response))
+         (etag (plist-get entry :etag)))
+    (list :etag (and etag (not (string-prefix-p "W/" etag)) etag)
+          :modified (plist-get entry :modified) :sha256 (secure-hash 'sha256 data))))
+
+(defun zr-tramp-webdav--local-copy-target (file)
+  "Read local FILE's destination version and bytes, or return `missing'."
+  (condition-case nil
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally file)
+        (cons (list :sha256 (secure-hash 'sha256 (current-buffer))) (buffer-string)))
+    (file-missing (cons 'missing nil))))
+
+(defun zr-tramp-webdav-copy-file-async (file newname callback &optional options)
   "Copy FILE to NEWNAME asynchronously, overwriting an existing file.
 Create destination parent directories.  At least one path must use WebDAV;
 the other may be local or WebDAV.  Call CALLBACK once with (SUCCESS ERROR),
 where ERROR is an Emacs condition or nil.  Return a cancellation function.
 Local uploads snapshot the saved bytes before returning.  Downloads are
 published locally after a complete response; same-server copies use COPY.
-Use configured or previously entered credentials; completion never prompts."
+Use configured or previously entered credentials; authentication never
+prompts during completion.
+OPTIONS may contain :check-function, called with the destination version
+and source digest before writing; it may return `skip' or signal refusal.
+:require-validator refuses unguarded remote replacement.  :backup-file
+saves existing destination bytes before replacement; :prune-function
+selects backup filenames to delete after success.  :result-function receives
+the actual written version before CALLBACK reports success.  Protected
+remote transfers and backup maintenance remain asynchronous."
   (let* ((file (expand-file-name file))
          (newname (expand-file-name newname))
          (source-remote (zr-tramp-webdav-file-name-p file))
          (target-remote (zr-tramp-webdav-file-name-p newname))
          (same-server (and source-remote target-remote (tramp-equal-remote file newname)))
+         (backup-file (plist-get options :backup-file))
+         (backup-remote (and backup-file (zr-tramp-webdav-file-name-p backup-file)))
          (http-defaults zr-http-default-options)
          (http-options zr-tramp-webdav-http-options)
          (authorizations
@@ -984,20 +1010,28 @@ Use configured or previously entered credentials; completion never prompts."
                     (let ((vec (tramp-dissect-file-name name)))
                       (cons (tramp-make-tramp-file-name vec 'noloc)
                             (zr-tramp-webdav--authorization vec))))
-                  (delq nil (list (and source-remote file) (and target-remote newname)))))
-         request done)
+                  (delq nil (list (and source-remote file) (and target-remote newname)
+                                  (and backup-remote backup-file)))))
+         request done backed-up published-version source-version)
     (unless (and (or source-remote target-remote)
                  (or source-remote (not (file-remote-p file)))
                  (or target-remote (not (file-remote-p newname)))
-                 (not (equal file newname)) (not (directory-name-p newname)))
+                 (not (equal file newname)) (not (directory-name-p newname))
+                 (or (not backup-file) backup-remote (not (file-remote-p backup-file))))
       (user-error "Async copies require distinct local/WebDAV file names"))
     (cl-labels
         ((finish (error)
            (unless done
              (setq done t)
              (when request (funcall request))
+             (when (and error published-version (not (eq (car error) 'quit)))
+               (message "Copy succeeded; backup cleanup failed: %s" (error-message-string error))
+               (setq error nil))
              (when (and error source-remote) (zr-tramp-webdav--flush file))
              (when target-remote (zr-tramp-webdav--flush newname))
+             (when (and (not error) published-version
+                        (plist-get options :result-function))
+               (funcall (plist-get options :result-function) published-version))
              (funcall callback (not error) error)))
          (send (name method continuation &optional headers data)
            (let ((zr-http-default-options http-defaults)
@@ -1013,7 +1047,8 @@ Use configured or previously entered credentials; completion never prompts."
                             (if error (finish error)
                               (condition-case err
                                   (funcall continuation response)
-                                (error (finish err))))))
+                                (error (finish err))
+                                (quit (finish err))))))
                         headers data
                         (lambda (vec)
                           (cdr (assoc (tramp-make-tramp-file-name vec 'noloc) authorizations)))))
@@ -1024,6 +1059,63 @@ Use configured or previously entered credentials; completion never prompts."
                    (funcall continuation (zr-tramp-webdav--stat-response response name)))
                  '(("Depth" . "0") ("Content-Type" . "application/xml; charset=utf-8"))
                  zr-tramp-webdav--propfind-body))
+         (regular-files (directory response)
+           (unless (= (plist-get response :status) 207)
+             (zr-tramp-webdav--http-error response directory))
+           (let* ((prefix (file-name-as-directory
+                           (tramp-file-name-localname (tramp-dissect-file-name directory))))
+                  result)
+             (dolist (entry (zr-tramp-webdav--entries response))
+               (let ((path (plist-get entry :path)))
+                 (when (and (string-prefix-p prefix path)
+                            (not (string-search "/" (substring path (length prefix)))))
+                   (unless (= (plist-get entry :status) 200)
+                     (zr-tramp-webdav--http-error entry directory))
+                   (unless (plist-get entry :directory)
+                     (push (concat directory (substring path (length prefix))) result)))))
+             result))
+         (prune-files (files)
+           (if (not files) (finish nil)
+             (if backup-remote
+                 (send (car files) "DELETE"
+                       (lambda (response)
+                         (zr-tramp-webdav--check-mutation-response response (car files))
+                         (zr-tramp-webdav--flush (car files))
+                         (prune-files (cdr files))))
+               (dolist (name files) (delete-file name))
+               (finish nil))))
+         (prune ()
+           (let ((select (and backed-up (plist-get options :prune-function))))
+             (if (not select) (finish nil)
+               (let ((directory (file-name-directory backup-file)))
+                 (if backup-remote
+                     (send directory "PROPFIND"
+                           (lambda (response)
+                             (prune-files (funcall select (regular-files directory response))))
+                           '(("Depth" . "1") ("Content-Type" . "application/xml; charset=utf-8"))
+                           zr-tramp-webdav--propfind-body)
+                   (prune-files
+                    (funcall select
+                             (cl-loop for (name . attributes)
+                                      in (directory-files-and-attributes directory t nil t 'integer)
+                                      when (null (file-attribute-type attributes)) collect name))))))))
+         (backup (data continuation)
+           (if (not backup-file) (funcall continuation)
+             (if backup-remote
+                 (mkdir (file-name-directory backup-file)
+                        (lambda ()
+                          (send backup-file "PUT"
+                                (lambda (response)
+                                  (zr-tramp-webdav--check-mutation-response response backup-file t)
+                                  (setq backed-up t)
+                                  (funcall continuation))
+                                '(("Content-Type" . "application/octet-stream")
+                                  ("If-None-Match" . "*")) data)))
+               (make-directory (file-name-directory backup-file) t)
+               (let ((coding-system-for-write 'no-conversion))
+                 (write-region data nil backup-file nil 'silent nil 'excl))
+               (setq backed-up t)
+               (funcall continuation))))
          (mkdir (directory continuation &optional retried)
            (let* ((vec (tramp-dissect-file-name directory))
                   (localname (tramp-file-name-localname vec)))
@@ -1049,6 +1141,65 @@ Use configured or previously entered credentials; completion never prompts."
                          (_
                           (tramp-set-file-property vec localname "zr-webdav-collection" t)
                           (funcall continuation))))))))
+         (publish (data version)
+           (let* ((missing (eq version 'missing))
+                  (conditions (when options
+                                (zr-tramp-webdav--conditions
+                                 (if missing '(:missing t) version))))
+                  (copy (and same-server
+                             (or (not options)
+                                 (and (plist-get source-version :etag)
+                                      (or missing (plist-get version :etag))))))
+                  (complete (lambda (response)
+                              (zr-tramp-webdav--check-mutation-response response newname)
+                              (when options
+                                (setq published-version
+                                      (zr-tramp-webdav--copy-version response data)))
+                              (prune))))
+             (if copy
+                 (send file "COPY" complete
+                       (append `(("Destination" . ,(zr-tramp-webdav--url
+                                                    (tramp-dissect-file-name newname)))
+                                 ("Overwrite" . ,(if (and options missing) "F" "T")))
+                               (when options
+                                 (append (list (cons "If-Match" (plist-get source-version :etag)))
+                                         (unless missing
+                                           (list (cons "If" (format "<%s> ([%s])"
+                                                                    (zr-tramp-webdav--url
+                                                                     (tramp-dissect-file-name newname))
+                                                                    (plist-get version :etag)))))))))
+               (send newname "PUT" complete
+                     (append '(("Content-Type" . "application/octet-stream")) conditions)
+                     data))))
+         (prepare (data version old-data)
+           (let ((decision (when (plist-get options :check-function)
+                             (funcall (plist-get options :check-function)
+                                      version (and data (secure-hash 'sha256 data))))))
+             (if (eq decision 'skip)
+                 (progn (setq published-version version) (finish nil))
+               (when (and target-remote (not (eq version 'missing))
+                          (plist-get options :require-validator)
+                          (not (zr-tramp-webdav--conditions version)))
+                 (signal 'file-error (list "Destination has no conditional write validator" newname)))
+               (if (and backup-file (not (eq version 'missing)))
+                   (backup old-data (lambda () (write-version data version)))
+                 (write-version data version)))))
+         (write-version (data version)
+           (if target-remote (publish data version)
+             (make-directory (file-name-directory newname) t)
+             (let ((temporary (make-temp-file
+                               (expand-file-name ".zr-webdav-" (file-name-directory newname)))))
+               (unwind-protect
+                   (progn
+                     (zr-tramp-webdav--write-bytes data temporary)
+                     (when (and options
+                                (not (equal version
+                                            (car (zr-tramp-webdav--local-copy-target newname)))))
+                       (signal 'file-error (list "Destination changed during backup" newname)))
+                     (rename-file temporary newname (or (not options) (not (eq version 'missing))))
+                     (when options (setq published-version (list :sha256 (secure-hash 'sha256 data)))))
+                 (when (file-exists-p temporary) (delete-file temporary))))
+             (prune)))
          (write-target (data)
            (if target-remote
                (mkdir
@@ -1058,28 +1209,21 @@ Use configured or previously entered credentials; completion never prompts."
                         (lambda (entry)
                           (when (plist-get entry :directory)
                             (signal 'file-error (list "Cannot overwrite a directory" newname)))
-                          (if same-server
-                              (send file "COPY"
+                          (cond
+                           ((not options) (publish data nil))
+                           ((not entry) (prepare data 'missing nil))
+                           (t (send newname "GET"
                                     (lambda (response)
-                                      (zr-tramp-webdav--check-mutation-response response file)
-                                      (finish nil))
-                                    `(("Destination" . ,(zr-tramp-webdav--url
-                                                         (tramp-dissect-file-name newname)))
-                                      ("Overwrite" . "T")))
-                            (send newname "PUT"
-                                  (lambda (response)
-                                    (zr-tramp-webdav--check-mutation-response response newname)
-                                    (finish nil))
-                                  '(("Content-Type" . "application/octet-stream")) data))))))
-             (make-directory (file-name-directory newname) t)
-             (let ((temporary (make-temp-file
-                               (expand-file-name ".zr-webdav-" (file-name-directory newname)))))
-               (unwind-protect
-                   (progn
-                     (zr-tramp-webdav--write-bytes data temporary)
-                     (rename-file temporary newname t))
-                 (when (file-exists-p temporary) (delete-file temporary))))
-             (finish nil))))
+                                      (unless (= (plist-get response :status) 200)
+                                        (zr-tramp-webdav--http-error response newname))
+                                      (let ((bytes (plist-get response :body)))
+                                        (prepare data (zr-tramp-webdav--copy-version response bytes)
+                                                 bytes)))
+                                    (zr-tramp-webdav--conditions entry))))))))
+             (if options
+                 (let ((target (zr-tramp-webdav--local-copy-target newname)))
+                   (prepare data (car target) (cdr target)))
+               (write-version data nil)))))
       (condition-case err
           (if source-remote
               (stat file
@@ -1087,11 +1231,14 @@ Use configured or previously entered credentials; completion never prompts."
                       (unless entry (signal 'file-missing (list "Source does not exist" file)))
                       (when (plist-get entry :directory)
                         (signal 'file-error (list "Cannot copy a directory" file)))
-                      (if same-server (write-target nil)
+                      (if (and same-server (not options)) (write-target nil)
                         (send file "GET"
                               (lambda (response)
                                 (unless (= (plist-get response :status) 200)
                                   (zr-tramp-webdav--http-error response file))
+                                (when options
+                                  (setq source-version (zr-tramp-webdav--copy-version
+                                                        response (plist-get response :body))))
                                 (write-target (plist-get response :body)))))))
             (write-target (zr-tramp-webdav--read-bytes file)))
         (error (finish err)))

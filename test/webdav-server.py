@@ -259,6 +259,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             condition = self.headers.get("If")
             if source not in FILES:
                 self.reply(404)
+            elif (self.headers.get("If-Match") is not None
+                  and self.headers["If-Match"] != etag(FILES[source])):
+                self.reply(412)
             elif condition and (target not in FILES or "[" + etag(FILES[target]) + "]" not in condition):
                 self.reply(412)
             elif target in FILES and self.headers.get("Overwrite") == "F":
