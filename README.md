@@ -318,23 +318,25 @@ HTTP 4xx/5xx 也作为响应返回，由业务代码判断；重定向及认证�
 `:max-bytes` 限制实际接收的响应体大小。详细选项见 `zr-http-default-options`。
 加载库不会改变 Emacs 的 URL 配置或进程环境。本轮只实现 curl 后端。
 
-`zr-terminal` 提供公共 OSC 编码、发送和 OSC 777 通知，`zr-wezterm` 负责
+`zr-terminal` 提供公共 OSC 编码、发送和 OSC 9/777 通知，`zr-wezterm` 负责
 `ZRTransport` JSON 分块传输。发送接口默认使用当前终端 frame，也可传入明确的
 frame，适合 daemon 的多个终端连接。目标必须是存活的终端 frame。
 
-在支持 OSC 777 notify 扩展的终端（如 WezTerm）中，可以直接发送通知，
+在支持 OSC 9 或 OSC 777 notify 扩展的终端（如 WezTerm）中，可以直接发送通知，
 或显式配置 `zr-notify` 使用终端通知后端：
 
 ```elisp
 (require 'zr-terminal)
 (zr-terminal-notify "Emacs" "任务完成")
+(zr-terminal-notify "" "任务完成") ; title 为空字符串时使用 OSC 9
 
 (use-package zr-notify
   :custom (zr-notify-function #'zr-notify-terminal))
 ;; (zr-notify-send "Emacs" "任务完成" :frame terminal-frame)
 ```
 
-通知文本里的分号和控制字符会替换为空格。终端通知后端仅使用 `:frame` 选项，
+通知文本里的控制字符会替换为空格，OSC 777 还会替换分号。
+终端通知后端仅使用 `:frame` 选项，
 不提供通知 ID、超时、优先级或操作按钮；没有有效的目标终端 frame 时跳过通知，
 并在每个 Emacs 会话中提示一次。图形界面可将 `zr-notify-function` 设为 nil，
 使用平台默认通知后端。

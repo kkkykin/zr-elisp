@@ -8,7 +8,7 @@
 
 ;; Set appt-disp-window-function to `zr-notify-appointment' to opt in.
 ;; Reminder schedules remain personal configuration.
-;; Set `zr-notify-function' to `zr-notify-terminal' for OSC 777 notifications.
+;; Set `zr-notify-function' to `zr-notify-terminal' for OSC notifications.
 ;; Enable `zr-notify-mode' to route `notifications-notify' through this library.
 
 ;;; Code:
@@ -29,9 +29,9 @@
 
 (defcustom zr-notify-function nil
   "Optional notification function accepting TITLE, BODY and keyword arguments.
-Use `zr-notify-terminal' to send OSC 777 notifications to a terminal frame."
+Use `zr-notify-terminal' to send OSC 9/777 notifications to a terminal frame."
   :type '(choice (const :tag "Platform default" nil)
-                 (const :tag "Terminal (OSC 777)" zr-notify-terminal)
+                 (const :tag "Terminal (OSC 9/777)" zr-notify-terminal)
                  function))
 
 (defvar zr-notify--windows-notifications (make-hash-table :test #'eq)
@@ -40,9 +40,10 @@ Use `zr-notify-terminal' to send OSC 777 notifications to a terminal frame."
 
 ;;;###autoload
 (defun zr-notify-terminal (title body &rest options)
-  "Send TITLE and BODY through the OSC 777 terminal notification backend.
+  "Send TITLE and BODY through the OSC terminal notification backend.
+An empty string TITLE uses OSC 9; otherwise use OSC 777.
 The :frame option selects a terminal frame, defaulting to the selected
-frame.  Other OPTIONS are ignored; OSC 777 has no notification IDs,
+frame.  Other OPTIONS are ignored; these protocols have no notification IDs,
 timeouts, urgency levels or actions.  Return t after sending, or nil
 when the target is not a live terminal frame.  Warn once per Emacs
 session when skipping an unusable frame."

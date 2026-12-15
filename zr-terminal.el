@@ -7,9 +7,9 @@
 ;;; Commentary:
 
 ;; Send OSC sequences to the selected terminal frame, or an explicit FRAME.
-;; `zr-terminal-notify' sends an OSC 777 notification on terminals supporting
-;; the rxvt notify extension, including WezTerm.  No terminal configuration
-;; or notification backend is changed when this library is loaded.
+;; `zr-terminal-notify' sends OSC 9 notifications for an empty title, or
+;; OSC 777 notifications using the rxvt notify extension otherwise.
+;; No terminal configuration or notification backend is changed on load.
 
 ;;; Code:
 
@@ -36,19 +36,24 @@ Return t after writing the sequence; the terminal does not acknowledge it."
 
 ;;;###autoload
 (defun zr-terminal-notify (title body &optional frame)
-  "Send TITLE and BODY as an OSC 777 notification to FRAME's terminal.
-FRAME defaults to the selected frame.  The terminal must support the
-rxvt notify extension.  Semicolons and control characters in TITLE and
-BODY are replaced with spaces because the protocol cannot escape them.
+  "Send TITLE and BODY as a notification to FRAME's terminal.
+An empty string TITLE uses OSC 9 with BODY; otherwise use OSC 777 with
+TITLE and BODY.  FRAME defaults to the selected frame.  The terminal
+must support the chosen protocol.  Control characters are replaced
+with spaces; OSC 777 also replaces semicolons in TITLE and BODY.
 Return t after sending; no notification ID is available."
   (interactive "sTitle: \nsBody: ")
-  (zr-terminal-send-osc
-   777 (format "notify;%s;%s"
-               (replace-regexp-in-string "[;\0-\x1f\u007f-\u009f\x80-\x9f]"
-                                         " " title)
-               (replace-regexp-in-string "[;\0-\x1f\u007f-\u009f\x80-\x9f]"
-                                         " " body))
-   frame))
+  (if (equal title "")
+      (zr-terminal-send-osc
+       9 (replace-regexp-in-string "[\0-\x1f\u007f-\u009f\x80-\x9f]" " " body)
+       frame)
+    (zr-terminal-send-osc
+     777 (format "notify;%s;%s"
+                 (replace-regexp-in-string "[;\0-\x1f\u007f-\u009f\x80-\x9f]"
+                                           " " title)
+                 (replace-regexp-in-string "[;\0-\x1f\u007f-\u009f\x80-\x9f]"
+                                           " " body))
+     frame)))
 
 (provide 'zr-terminal)
 ;;; zr-terminal.el ends here

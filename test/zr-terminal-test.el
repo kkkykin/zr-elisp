@@ -18,6 +18,24 @@
                    (encode-coding-string "\e]777;notify;任务完成;中文😀\a"
                                          'utf-8 t)))))
 
+(ert-deftest zr-terminal-test-notify-empty-title-sends-osc9 ()
+  "An empty title sends only UTF-8 body text, preserving semicolons."
+  (let (sent target)
+    (cl-letf (((symbol-function 'send-string-to-terminal)
+               (lambda (string frame) (setq sent string target frame))))
+      (should (zr-terminal-notify "" "中文;😀")))
+    (should (eq target (selected-frame)))
+    (should-not (multibyte-string-p sent))
+    (should (equal sent (encode-coding-string "\e]9;中文;😀\a" 'utf-8 t)))))
+
+(ert-deftest zr-terminal-test-notify-osc9-sanitizes-controls ()
+  "OSC 9 text cannot terminate or cancel the sequence."
+  (let (sent)
+    (cl-letf (((symbol-function 'send-string-to-terminal)
+               (lambda (string _frame) (setq sent string))))
+      (zr-terminal-notify "" "x\ny\a\e]52;clipboard\x18\x9c\u009c"))
+    (should (equal sent "\e]9;x y  ]52;clipboard   \a"))))
+
 (ert-deftest zr-terminal-test-notify-sanitizes-protocol-delimiters ()
   "Text cannot introduce another field, terminate OSC, or cancel it."
   (let (sent)
@@ -35,7 +53,10 @@
                (lambda (frame) (not (eq frame 'client-frame))))
               ((symbol-function 'send-string-to-terminal)
                (lambda (_string frame) (setq target frame))))
-      (should (zr-terminal-notify "title" "body" 'client-frame)))
+      (dolist (title '("title" ""))
+        (setq target nil)
+        (should (zr-terminal-notify title "body" 'client-frame))
+        (should (eq target 'client-frame))))
     (should (eq target 'client-frame))
     (should (eq selected (selected-frame)))))
 
@@ -66,7 +87,8 @@
   "A failed write must not be reported as a sent notification."
   (cl-letf (((symbol-function 'send-string-to-terminal)
              (lambda (&rest _) (error "Broken pipe"))))
-    (should-error (zr-terminal-notify "title" "body"))))
+    (dolist (title '("title" ""))
+      (should-error (zr-terminal-notify title "body")))))
 
 (provide 'zr-terminal-test)
 ;;; zr-terminal-test.el ends here
