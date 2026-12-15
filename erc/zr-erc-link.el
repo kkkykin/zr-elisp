@@ -5,9 +5,12 @@
 ;; Enable `erc-zr-link-mode' to turn rule matches into clickable actions.
 ;; `zr-erc-link-rules' dispatches files, ERC commands and Org
 ;; links.  Files open in separate buffers; see README.md for configuration.
+;; Ordinary URLs use ERC's native buttons.
 ;;; Code:
 (require 'zr-erc-common)
+(require 'erc-button)
 (require 'button)
+(require 'text-property-search)
 (require 'ol)
 (require 'auth-source)
 (require 'url-parse)
@@ -17,9 +20,10 @@
 
 (defgroup zr-erc-link nil "Rule-based link actions in ERC." :group 'erc)
 (defcustom zr-erc-link-rules
-  '((:regexp "https?://[^[:space:]<>\"\x01]+\\.\\(?:png\\|jpe?g\\|gif\\|webp\\|avif\\|pdf\\|zip\\|gz\\|7z\\|tar\\|txt\\|mp4\\|mp3\\)\\(?:[?#][^[:space:]<>\"\x01]*\\)?" :type file)
-    (:regexp "\\b\\(?:https?\\|file\\):[^[:space:]<>\"\x01]+" :type org))
-  "Ordered rules for clickable message text; nil disables recognition.
+  '((:regexp "https?://[^[:space:]<>\"\x01]+\\.\\(?:png\\|jpe?g\\|gif\\|webp\\|avif\\|pdf\\|zip\\|gz\\|7z\\|tar\\|txt\\|mp4\\|mp3\\)\\(?:[?#][^[:space:]<>\"\x01]*\\)?" :type file))
+  "Ordered rules for clickable message text; nil disables rule recognition.
+Unmatched text keeps ERC's native buttons, controlled by `erc-button-mode'
+and `erc-button-alist'.  The default rules only recognize file links.
 Each rule has :type (file, command or org).  A rule without :regexp
 or :url-tag supplies defaults for later rules of the same type.  Defaults
 respect :selector and merge in order; later values override earlier ones.
@@ -336,27 +340,39 @@ CALLBACK receives the downloaded file and ITEM, or nil and ITEM on failure."
          (message "ERC files: %s" (error-message-string err))
          (funcall finish nil item))))))
 
+(defun zr-erc-link--previous-button-position (property)
+  "Return the nearest position at or before point with non-nil PROPERTY."
+  (if (and (< (point) (point-max)) (get-text-property (point) property))
+      (point)
+    (when-let* ((match (save-excursion (text-property-search-backward property))))
+      (1- (prop-match-end match)))))
+
 ;;;###autoload
 (defun zr-erc-link-open (&optional beg end)
-  "Open the rule link at point, or the nearest rule link before point.
+  "Activate the rule or ERC button at point, or the nearest one before point.
 File links open asynchronously in separate buffers.  Command and Org
-links use their configured actions.
+links use their configured actions; native ERC buttons use their callbacks.
 With an active region, fetch all file links overlapping it.  A prefix
 argument uses the selected window's visible range instead of the region.
 From Lisp, BEG and END specify that range; END is exclusive.  Range opens
-skip command and Org links, fetch all files, and display only the first
-successful file after the requests finish.  All fetched files share a
-temporary directory, so Image mode's n/p can browse its images."
+skip command, Org and native ERC buttons, fetch all files, and display only
+the first successful file after the requests finish.  All fetched files
+share a temporary directory, so Image mode's n/p can browse its images."
   (interactive
    (cond (current-prefix-arg (list (window-start) (window-end nil t)))
          ((use-region-p) (list (region-beginning) (region-end)))))
   (if (and beg end)
       (zr-erc-link--open-files (zr-erc-link--file-buttons beg end))
-    (let ((button (previous-button (point) t)))
-      (while (and button (not (button-get button 'zr-erc-link-item)))
-        (setq button (previous-button (button-start button))))
-      (unless button (user-error "No link at or before point"))
-      (zr-erc-link--activate button))))
+    (let* ((rule (zr-erc-link--previous-button-position 'zr-erc-link-item))
+           (native (zr-erc-link--previous-button-position 'erc-callback))
+           (position (cond ((and rule native) (max rule native))
+                           (rule) (native))))
+      (unless position (user-error "No link at or before point"))
+      (save-excursion
+        (goto-char position)
+        (if (get-text-property position 'zr-erc-link-item)
+            (zr-erc-link--activate (button-at position))
+          (erc-button-press-button))))))
 
 ;;;###autoload
 (defun zr-erc-link-download (destination &optional overwrite)

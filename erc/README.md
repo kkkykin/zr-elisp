@@ -692,10 +692,12 @@ make check-parens byte-compile FILE=erc/zr-erc-media.el
 `zr-erc-link-rules` matches displayed message text with `:regexp` and turns
 matches into buttons. Rules run in order; earlier rules win overlapping
 ranges. A rule can match multiple occurrences. Empty matches are ignored,
-and nil rules disable recognition. `:selector` uses the same message selectors
-as the other modules. `:replace` expands regexp backreferences with case
-preserved; without it, the matched text is the action target. The displayed
-text remains unchanged. There is no automatic punctuation trimming.
+and nil rules disable this module's recognition. Unmatched text keeps ERC's
+native buttons, controlled by `erc-button-mode` and `erc-button-alist`.
+`:selector` uses the same message selectors as the other modules. `:replace`
+expands regexp backreferences with case preserved; without it, the matched
+text is the action target. The displayed text remains unchanged. There is
+no automatic punctuation trimming.
 
 A default entry has `:type` and parameters, with neither `:regexp` nor
 `:url-tag`. It supplies defaults to later matching rules of the same type,
@@ -731,10 +733,11 @@ entries does not create buttons.
 | `org` | Pass the target to `org-link-open-from-string` from `ol` |
 
 The default file rule recognizes common image and other file extensions.
-Ordinary HTTP(S) and `file:` links go to Org, which uses its existing
+Ordinary URLs, including `file:` links, use ERC's native buttons and
+`browse-url`. Org links need an explicit `org` rule and use the existing Org
 configuration; this module does not install or modify `org-link-parameters`.
-Custom Org link types need an appropriate `org` rule. All actions require
-explicit activation; receiving a message never fetches or opens its links.
+All actions require explicit activation; receiving a message never fetches
+or opens its links.
 
 For a bridge's merged-forward message, put a command rule before the defaults:
 
@@ -759,18 +762,20 @@ An Org rule can also extract a target from surrounding text:
 '(:regexp "文档(\\([^)]*\\))" :replace "\\1" :type org)
 ```
 
-`M-x zr-erc-link-open` opens the recognized link at point, or searches backward
-for the nearest recognized link. It uses the same action as RET/mouse-2.
+`M-x zr-erc-link-open` activates the rule or native ERC button at point, or
+searches backward for the nearest one of either kind. It uses the same action
+as RET/mouse-2 and skips unrelated buttons.
 File links fetch the original data asynchronously into a temporary file and
 open it with Emacs's native file logic. Emacs chooses the mode and displays
 images in that file's buffer. Nothing is inserted into the ERC buffer.
 
 With an active region, `zr-erc-link-open` fetches every overlapping file link.
 With a prefix argument, it uses the selected window's visible range instead,
-even when the region is active. Command and Org links are skipped in ranges.
-After all requests finish, only the first successfully fetched file in message
-order opens in a buffer. The other files stay on disk without creating buffers.
-Expired links and failed requests do not stop the remaining files.
+even when the region is active. Command, Org and native ERC buttons are skipped
+in ranges. After all requests finish, only the first successfully fetched file
+in message order opens in a buffer. The other files stay on disk without
+creating buffers. Expired links and failed requests do not stop the remaining
+files.
 
 All fetched files share one dedicated temporary directory for the Emacs
 session. In Image mode, native `n`/`p` browse images in this directory and skip
