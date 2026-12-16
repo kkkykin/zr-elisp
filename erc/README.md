@@ -763,8 +763,24 @@ An Org rule can also extract a target from surrounding text:
 ```
 
 `M-x zr-erc-link-open` activates the rule or native ERC button at point, or
-searches backward for the nearest one of either kind. It uses the same action
-as RET/mouse-2 and skips unrelated buttons.
+searches backward for the nearest one with an allowed `erc-callback`.
+`zr-erc-link-open-callbacks` defaults to
+`(browse-url-button-open-url zr-erc-link--open-item)`, so it opens native URLs
+and rule links while skipping nickname popups and other callbacks. Rule links
+store their action in `erc-callback` and its arguments in `erc-data`, and use
+the same action for RET/mouse-2.
+
+For example, to open only native URLs through the command in a buffer:
+
+```elisp
+(setq-local zr-erc-link-open-callbacks '(browse-url-button-open-url))
+```
+
+Add other callback functions to the list to allow them. Setting it to nil
+disables single-link activation through `zr-erc-link-open`. This setting applies
+to opening at or before point; direct RET/mouse-2 activation and the file-range
+operations below use their usual actions.
+
 File links fetch the original data asynchronously into a temporary file and
 open it with Emacs's native file logic. Emacs chooses the mode and displays
 images in that file's buffer. Nothing is inserted into the ERC buffer.

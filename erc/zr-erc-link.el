@@ -55,6 +55,17 @@ final URL so custom credentials cannot be forwarded to another host.
 This option supports buffer-local values."
   :type 'sexp :group 'zr-erc-link)
 
+(defcustom zr-erc-link-open-callbacks
+  '(browse-url-button-open-url zr-erc-link--open-item)
+  "Allowed `erc-callback' functions for opening a single link.
+`zr-erc-link-open' activates the callback at point or searches backward
+for the nearest allowed one.  The defaults open native URL buttons and
+rule links; nickname callbacks are skipped.  Nil disables single-link
+activation through this command.  Direct button activation and file-range
+operations use their usual actions.
+This option supports buffer-local values."
+  :type '(repeat function) :group 'zr-erc-link)
+
 (defcustom zr-erc-link-http-options '(:max-bytes 67108864)
   "HTTP options overriding `zr-http-default-options' for file links.
 Rules can override :proxy, :timeout and :max-bytes for individual links."
@@ -340,18 +351,25 @@ CALLBACK receives the downloaded file and ITEM, or nil and ITEM on failure."
          (message "ERC files: %s" (error-message-string err))
          (funcall finish nil item))))))
 
-(defun zr-erc-link--previous-button-position (property)
-  "Return the nearest position at or before point with non-nil PROPERTY."
-  (if (and (< (point) (point-max)) (get-text-property (point) property))
+(defun zr-erc-link--previous-button-position ()
+  "Return the nearest position at or before point with an allowed callback."
+  (if (and (< (point) (point-max))
+           (when-let* ((callback (get-text-property (point) 'erc-callback)))
+             (memq callback zr-erc-link-open-callbacks)))
       (point)
-    (when-let* ((match (save-excursion (text-property-search-backward property))))
+    (when-let* ((match (save-excursion
+                        (text-property-search-backward
+                         'erc-callback zr-erc-link-open-callbacks
+                         (lambda (callbacks callback)
+                           (and callback (memq callback callbacks)))))))
       (1- (prop-match-end match)))))
 
 ;;;###autoload
 (defun zr-erc-link-open (&optional beg end)
-  "Activate the rule or ERC button at point, or the nearest one before point.
+  "Activate an allowed link callback at point or the nearest one before point.
 File links open asynchronously in separate buffers.  Command and Org
-links use their configured actions; native ERC buttons use their callbacks.
+links use their configured actions; native URLs use their ERC callbacks.
+`zr-erc-link-open-callbacks' controls which callbacks are eligible.
 With an active region, fetch all file links overlapping it.  A prefix
 argument uses the selected window's visible range instead of the region.
 From Lisp, BEG and END specify that range; END is exclusive.  Range opens
@@ -363,16 +381,11 @@ share a temporary directory, so Image mode's n/p can browse its images."
          ((use-region-p) (list (region-beginning) (region-end)))))
   (if (and beg end)
       (zr-erc-link--open-files (zr-erc-link--file-buttons beg end))
-    (let* ((rule (zr-erc-link--previous-button-position 'zr-erc-link-item))
-           (native (zr-erc-link--previous-button-position 'erc-callback))
-           (position (cond ((and rule native) (max rule native))
-                           (rule) (native))))
+    (let ((position (zr-erc-link--previous-button-position)))
       (unless position (user-error "No link at or before point"))
       (save-excursion
         (goto-char position)
-        (if (get-text-property position 'zr-erc-link-item)
-            (zr-erc-link--activate (button-at position))
-          (erc-button-press-button))))))
+        (erc-button-press-button)))))
 
 ;;;###autoload
 (defun zr-erc-link-download (destination &optional overwrite)
@@ -398,25 +411,30 @@ Existing files require explicit OVERWRITE permission."
     (zr-erc-link--fetch item (expand-file-name destination) overwrite)))
 
 (defun zr-erc-link--activate (button)
-  "Dispatch BUTTON's rule action in its ERC buffer."
+  "Activate BUTTON's ERC callback in its buffer."
   (with-current-buffer (if (markerp button) (marker-buffer button) (current-buffer))
-    (let* ((item (button-get button 'zr-erc-link-item))
-           (target (plist-get item :target)))
-      (pcase (plist-get item :type)
-        ('file (zr-erc-link--fetch item))
-        ('command
-         (unless (and (string-match-p "\\`/[[:alpha:]][[:alnum:]-]*\\(?:[ \t]\\|\\'\\)" target)
-                      (not (string-match-p "[\r\n\x00]" target)))
-           (user-error "Link target must be a single ERC slash command"))
-         (let ((inhibit-read-only t)) (erc-send-input target)))
-        ('org (org-link-open-from-string target current-prefix-arg))
-        (_ (user-error "Unknown link action"))))))
+    (save-excursion
+      (goto-char (button-start button))
+      (erc-button-press-button))))
+
+(defun zr-erc-link--open-item (item)
+  "Dispatch ITEM's rule action in the current ERC buffer."
+  (let ((target (plist-get item :target)))
+    (pcase (plist-get item :type)
+      ('file (zr-erc-link--fetch item))
+      ('command
+       (unless (and (string-match-p "\\`/[[:alpha:]][[:alnum:]-]*\\(?:[ \t]\\|\\'\\)" target)
+                    (not (string-match-p "[\r\n\x00]" target)))
+         (user-error "Link target must be a single ERC slash command"))
+       (let ((inhibit-read-only t)) (erc-send-input target)))
+      ('org (org-link-open-from-string target current-prefix-arg))
+      (_ (user-error "Unknown link action")))))
 
 (defun zr-erc-link--buttonize (start end item)
   "Turn START to END into a button for ITEM."
-  (remove-text-properties start end '(keymap nil erc-callback nil erc-data nil))
   (make-text-button start end 'action #'zr-erc-link--activate
                     'keymap button-map 'follow-link t 'zr-erc-link-item item
+                    'erc-callback #'zr-erc-link--open-item 'erc-data (list item)
                     'help-echo (pcase (plist-get item :type)
                                  ('file "RET: open in a separate buffer")
                                  ('command "RET: execute ERC command")
