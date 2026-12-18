@@ -56,7 +56,8 @@ This option supports buffer-local values."
   :type 'sexp :group 'zr-erc-link)
 
 (defcustom zr-erc-link-open-callbacks
-  '(browse-url-button-open-url zr-erc-link--open-item)
+  '(browse-url-button-open-url zr-erc-link--file-callback
+    zr-erc-link--command-callback zr-erc-link--org-callback)
   "Allowed `erc-callback' functions for opening a single link.
 `zr-erc-link-open' activates the callback at point or searches backward
 for the nearest allowed one.  The defaults open native URL buttons and
@@ -79,6 +80,7 @@ Rules can override :proxy, :timeout and :max-bytes for individual links."
 (defvar zr-erc-link--file-sequence 0
   "Sequence number preserving request order for equal message times.")
 (defvar erc-zr-link-mode)
+(defvar zr-erc-notifications-callback-range-functions nil)
 
 (defun zr-erc-link--option (rule key fallback)
   "Read KEY from RULE, or use FALLBACK when KEY is absent."
@@ -417,28 +419,75 @@ Existing files require explicit OVERWRITE permission."
       (goto-char (button-start button))
       (erc-button-press-button))))
 
-(defun zr-erc-link--open-item (item)
-  "Dispatch ITEM's rule action in the current ERC buffer."
+(defun zr-erc-link--file-callback (item)
+  "Fetch ITEM's file in the current ERC buffer."
+  (zr-erc-link--fetch item))
+
+(defun zr-erc-link--command-callback (item)
+  "Execute ITEM's single slash command in the current ERC buffer."
   (let ((target (plist-get item :target)))
-    (pcase (plist-get item :type)
-      ('file (zr-erc-link--fetch item))
-      ('command
-       (unless (and (string-match-p "\\`/[[:alpha:]][[:alnum:]-]*\\(?:[ \t]\\|\\'\\)" target)
-                    (not (string-match-p "[\r\n\x00]" target)))
-         (user-error "Link target must be a single ERC slash command"))
-       (let ((inhibit-read-only t)) (erc-send-input target)))
-      ('org (org-link-open-from-string target current-prefix-arg))
-      (_ (user-error "Unknown link action")))))
+    (unless (and (string-match-p "\\`/[[:alpha:]][[:alnum:]-]*\\(?:[ \t]\\|\\'\\)" target)
+                 (not (string-match-p "[\r\n\x00]" target)))
+      (user-error "Link target must be a single ERC slash command"))
+    (let ((inhibit-read-only t)) (erc-send-input target))))
+
+(defun zr-erc-link--org-callback (item)
+  "Open ITEM's Org link with the current prefix argument."
+  (org-link-open-from-string (plist-get item :target) current-prefix-arg))
+
+(defun zr-erc-link--callback (item)
+  "Return the ERC callback for ITEM's action type."
+  (pcase (plist-get item :type)
+    ('file #'zr-erc-link--file-callback)
+    ('command #'zr-erc-link--command-callback)
+    ('org #'zr-erc-link--org-callback)
+    (_ (user-error "Unknown link action"))))
 
 (defun zr-erc-link--buttonize (start end item)
   "Turn START to END into a button for ITEM."
   (make-text-button start end 'action #'zr-erc-link--activate
                     'keymap button-map 'follow-link t 'zr-erc-link-item item
-                    'erc-callback #'zr-erc-link--open-item 'erc-data (list item)
+                    'erc-callback (zr-erc-link--callback item) 'erc-data (list item)
                     'help-echo (pcase (plist-get item :type)
                                  ('file "RET: open in a separate buffer")
                                  ('command "RET: execute ERC command")
                                  ('org "RET: open Org link"))))
+
+(defun zr-erc-link--matches (text context)
+  "Return (BEGIN END ITEM) matches for TEXT and CONTEXT in rule order.
+Offsets are zero-based; empty and overlapping matches are skipped.
+Tag rules supply no text ranges.  Recognition never activates an action."
+  (save-match-data
+    (let ((case-fold-search nil) matches)
+      (dolist (rule zr-erc-link-rules)
+        (when-let* (((not (plist-get rule :url-tag)))
+                    ((zr-erc-selector-match-p (plist-get rule :selector) context))
+                    (regexp (plist-get rule :regexp)))
+          (let ((offset 0))
+            (while (and (<= offset (length text)) (string-match regexp text offset))
+              (let* ((beg (match-beginning 0))
+                     (end (match-end 0))
+                     (value (match-string 0 text))
+                     ;; Expand against the source to preserve anchors and groups.
+                     (target (if-let* ((replacement (plist-get rule :replace)))
+                                 (match-substitute-replacement replacement t nil text)
+                               value)))
+                (setq offset (if (= beg end) (1+ end) end))
+                (unless (or (= beg end)
+                            (cl-some (lambda (match)
+                                       (and (< beg (cadr match)) (< (car match) end)))
+                                     matches))
+                  (when-let* ((item (zr-erc-link--make-item target rule context)))
+                    (push (list beg end item) matches))))))))
+      (nreverse matches))))
+
+(defun zr-erc-link--notification-ranges (text context)
+  "Return callback ranges for TEXT and CONTEXT before notifications run."
+  (when (and (erc-response-p erc--parsed-response)
+             (member (erc-response.command erc--parsed-response) '("PRIVMSG" "NOTICE")))
+    (mapcar (pcase-lambda (`(,beg ,end ,item))
+              (list beg end (zr-erc-link--callback item)))
+            (zr-erc-link--matches text context))))
 
 (defun zr-erc-link--insert ()
   "Apply link rules to the narrowed incoming ERC message."
@@ -447,36 +496,17 @@ Existing files require explicit OVERWRITE permission."
     (let ((context (zr-erc-context erc-message-parsed))
           (text (buffer-substring-no-properties (point-min) (point-max)))
           (base (point-min))
-          (case-fold-search nil)
-          ranges seen tagged)
+          seen tagged)
       (save-excursion
+        (pcase-dolist (`(,beg ,end ,item) (zr-erc-link--matches text context))
+          (push (plist-get item :target) seen)
+          (zr-erc-link--buttonize (+ base beg) (+ base end) item))
         (dolist (rule zr-erc-link-rules)
-          (when (zr-erc-selector-match-p (plist-get rule :selector) context)
-            (if-let* ((tag (plist-get rule :url-tag)))
-                (when-let* ((value (cdr (assoc tag (plist-get context :tags))))
-                            (item (zr-erc-link--item value context rule)))
-                  (push item tagged))
-              (when-let* ((regexp (plist-get rule :regexp)))
-                (let ((offset 0))
-                  (while (and (<= offset (length text)) (string-match regexp text offset))
-                    (let* ((beg (match-beginning 0))
-                           (end (match-end 0))
-                           (value (match-string 0 text))
-                           ;; Expand against the original source so anchors and
-                           ;; capture groups keep their matching semantics.
-                           (target (if-let* ((replacement (plist-get rule :replace)))
-                                       (match-substitute-replacement replacement t nil text)
-                                     value)))
-                      (setq offset (if (= beg end) (1+ end) end))
-                      (unless (or (= beg end)
-                                  (cl-some (lambda (range)
-                                             (and (< beg (cdr range)) (< (car range) end)))
-                                           ranges))
-                        (when-let* ((item (zr-erc-link--make-item
-                                          target rule context)))
-                          (push (cons beg end) ranges)
-                          (push (plist-get item :target) seen)
-                          (zr-erc-link--buttonize (+ base beg) (+ base end) item))))))))))
+          (when-let* (((zr-erc-selector-match-p (plist-get rule :selector) context))
+                      (tag (plist-get rule :url-tag))
+                      (value (cdr (assoc tag (plist-get context :tags))))
+                      (item (zr-erc-link--item value context rule)))
+            (push item tagged)))
         ;; Append tags after scanning text, keeping original offsets stable
         ;; and avoiding duplicate targets already present in the message.
         (dolist (item (nreverse tagged))
@@ -492,8 +522,12 @@ Existing files require explicit OVERWRITE permission."
 ;;;###autoload (autoload 'erc-zr-link-mode "zr-erc-link" nil t)
 (define-erc-module zr-link nil
   "Turn message rule matches into file, ERC command and Org link buttons."
-  ((add-hook 'erc-insert-post-hook #'zr-erc-link--insert 95))
+  ((add-hook 'erc-insert-post-hook #'zr-erc-link--insert 95)
+   (add-hook 'zr-erc-notifications-callback-range-functions
+             #'zr-erc-link--notification-ranges))
   ((remove-hook 'erc-insert-post-hook #'zr-erc-link--insert)
+   (remove-hook 'zr-erc-notifications-callback-range-functions
+                #'zr-erc-link--notification-ranges)
    (erc-buffer-list #'zr-erc-link--cleanup-buffer)))
 
 (provide 'zr-erc-link)

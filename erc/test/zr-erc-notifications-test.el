@@ -7,6 +7,7 @@
 (require 'erc-sasl)
 (require 'zr-erc-notifications)
 (require 'zr-erc-display)
+(require 'zr-erc-link)
 (require 'zr-notify)
 
 (defmacro zr-erc-notifications-test--with-module (&rest body)
@@ -40,7 +41,18 @@
        (setq erc-default-recipients (list (erc-target)))
        (erc--initialize-markers nil nil)
        (erc-fill-wrap-mode 1)
+       (add-hook 'erc-insert-modify-hook #'erc-button-add-buttons -10 t)
        ,@body)))
+
+(defmacro zr-erc-notifications-test--with-links (&rest body)
+  "Enable link recognition for BODY and restore its notification hook."
+  (declare (indent 0) (debug t))
+  `(let ((erc-insert-post-hook (copy-sequence erc-insert-post-hook))
+         (zr-erc-notifications-callback-range-functions
+          (copy-sequence zr-erc-notifications-callback-range-functions)))
+     (unwind-protect
+         (progn (erc-zr-link-mode 1) ,@body)
+       (erc-zr-link-mode -1))))
 
 (defmacro zr-erc-notifications-test--with-server (&rest body)
   "Run BODY with a separate ERC server buffer and offline process."
@@ -173,6 +185,182 @@
             (should (string-match-p (regexp-quote (car sample))
                                     (plist-get (car sent) :title))))
           (should (= (length sent) 3)))))))
+
+(ert-deftest zr-erc-notifications-url-only-channel-mentions ()
+  "Nicknames inside URLs do not notify, and disabling restores native behavior."
+  (let ((regression "[me-123/relay] https://bridge.me.example/forward.md")
+        (zr-erc-notifications-rules '((:notify t)))
+        sent)
+    (cl-letf (((symbol-function 'notifications-notify)
+               (lambda (&rest options) (push options sent) 7)))
+      (zr-erc-notifications-test--with-module
+        (zr-erc-notifications-test--with-conversation "#relay"
+          (dolist (body (list "[me-123/relay] [            ]"
+                             regression
+                             "https://example.test/me"
+                             "https://example.test/?user=me"
+                             "https://example.test/#me"
+                             "HTTP://bridge.ME.example/forward.md"
+                             "www.me.example/forward.md"
+                             "ftp://bridge.me.example/forward.md"
+                             "[https://bridge.me.example/forward.md]"
+                             "[forward](https://bridge.me.example/forward.md)"
+                             "<https://bridge.me.example/forward.md>"
+                             "(https://bridge.me.example/forward.md)"
+                             "https://bridge.me.example/a https://example.test/me"))
+            (zr-erc-notifications-test--insert "bridge-bot" body)
+            (should-not sent))
+          (should (string-match-p (regexp-quote regression) (buffer-string)))
+          (should (text-property-any (point-min) (point-max)
+                                     'font-lock-face 'erc-current-nick-face))
+          (erc-zr-notifications-mode -1)
+          (zr-erc-notifications-test--insert "bridge-bot" regression)
+          (should (= (length sent) 1)))))))
+
+(ert-deftest zr-erc-notifications-mentions-outside-urls ()
+  "Mentions outside URLs still notify with the original notification body."
+  (let (sent)
+    (cl-letf (((symbol-function 'notifications-notify)
+               (lambda (&rest options) (push options sent) 7)))
+      (zr-erc-notifications-test--with-module
+        (zr-erc-notifications-test--with-conversation "#c"
+          (dolist (body '("me: https://bridge.me.example/forward.md"
+                          "https://bridge.me.example/forward.md me: hello"
+                          "https://example.test/me ME: hello https://example.test/#me"
+                          "me: https://example.test/forward.md"
+                          "(https://bridge.me.example/forward.md), me: hello"))
+            (let ((count (length sent)))
+              (zr-erc-notifications-test--insert "bridge-bot" body)
+              (should (= (length sent) (1+ count)))
+              (should (equal (plist-get (car sent) :body) (concat body "\n"))))))))))
+
+(ert-deftest zr-erc-notifications-query-url-mentions ()
+  "URLs in private messages preserve the native notification behavior."
+  (dolist (body '("https://bridge.me.example/forward.md"
+                  "https://example.test/forward.md"))
+    (let (sent)
+      (cl-letf (((symbol-function 'notifications-notify)
+                 (lambda (&rest options) (push options sent) 7)))
+        (zr-erc-notifications-test--with-module
+          (zr-erc-notifications-test--with-conversation "bridge-bot"
+            (erc-zr-notifications-mode -1)
+            (zr-erc-notifications-test--insert "bridge-bot" body)
+            (let ((native-count (length sent)))
+              (should (> native-count 0))
+              (setq sent nil)
+              (erc-zr-notifications-mode 1)
+              (zr-erc-notifications-test--insert "bridge-bot" body)
+              (should (= (length sent) native-count)))))))))
+
+(ert-deftest zr-erc-notifications-link-callbacks-and-configuration ()
+  "All link types are excluded by default; each callback can be allowed."
+  (pcase-dolist (`(,callback ,rule ,body)
+                '((zr-erc-link--file-callback
+                   (:regexp "media:me" :replace "https://files.example/doc.pdf" :type file)
+                   "media:me")
+                  (zr-erc-link--file-callback
+                   (:regexp "https://files\\.me\\.example/doc\\.pdf" :type file)
+                   "https://files.me.example/doc.pdf")
+                  (zr-erc-link--command-callback
+                   (:regexp "action:me" :replace "/join #example" :type command)
+                   "action:me")
+                  (zr-erc-link--org-callback
+                   (:regexp "project:me" :type org)
+                   "project:me")))
+    (let ((zr-erc-link-rules (list rule)) sent)
+      (cl-letf (((symbol-function 'notifications-notify)
+                 (lambda (&rest options) (push options sent) 7))
+                ((symbol-function 'zr-erc-link--fetch)
+                 (lambda (&rest _) (ert-fail "Receiving links must not fetch")))
+                ((symbol-function 'erc-send-input)
+                 (lambda (&rest _) (ert-fail "Receiving links must not execute commands")))
+                ((symbol-function 'org-link-open-from-string)
+                 (lambda (&rest _) (ert-fail "Receiving links must not open Org links"))))
+        (zr-erc-notifications-test--with-module
+          (zr-erc-notifications-test--with-conversation "#c"
+            (zr-erc-notifications-test--with-links
+              (zr-erc-notifications-test--insert "bridge-bot" body)
+              (should-not sent)
+              (should (eq (button-get (next-button (point-min) t) 'erc-callback) callback))
+              (let ((zr-erc-notifications-skip-callbacks
+                     (remq callback zr-erc-notifications-skip-callbacks)))
+                (zr-erc-notifications-test--insert "bridge-bot" body)
+                (should (= (length sent) 1)))
+              (setq sent nil)
+              (zr-erc-notifications-test--insert "bridge-bot" (concat body " me: hello"))
+              (should (= (length sent) 1))
+              (setq sent nil)
+              (let ((zr-erc-notifications-skip-callbacks nil))
+                (zr-erc-notifications-test--insert "bridge-bot" body)
+                (should (= (length sent) 1))))))))))
+
+(ert-deftest zr-erc-notifications-link-selectors-order-and-disable ()
+  "Notification ranges follow selectors, overlap order and link mode state."
+  (pcase-dolist (`(,rules ,callbacks ,body)
+                '((((:regexp "project:me" :type org :selector (:sender "^other$")))
+                   (zr-erc-link--org-callback) "project:me")
+                  (((:regexp "project:me" :type org)
+                    (:regexp "project:me" :type command :replace "/join #example"))
+                   (zr-erc-link--command-callback) "project:me")
+                  (((:regexp "project:other" :type org)
+                    (:regexp "me: project:other" :type command :replace "/join #example"))
+                   (zr-erc-link--command-callback zr-erc-link--org-callback)
+                   "me: project:other")))
+    (let ((zr-erc-link-rules rules)
+          (zr-erc-notifications-skip-callbacks callbacks)
+          sent)
+      (cl-letf (((symbol-function 'notifications-notify)
+                 (lambda (&rest options) (push options sent) 7)))
+        (zr-erc-notifications-test--with-module
+          (zr-erc-notifications-test--with-conversation "#c"
+            (zr-erc-notifications-test--with-links
+              (zr-erc-notifications-test--insert "bridge-bot" body)
+              (should (= (length sent) 1))))))))
+  (let ((zr-erc-link-rules '((:regexp "project:me" :type org))) sent)
+    (cl-letf (((symbol-function 'notifications-notify)
+               (lambda (&rest options) (push options sent) 7)))
+      (zr-erc-notifications-test--with-module
+        (zr-erc-notifications-test--with-conversation "#c"
+          (zr-erc-notifications-test--with-links
+            (zr-erc-notifications-test--insert "bridge-bot" "project:me")
+            (should-not sent)
+            (erc-zr-link-mode -1)
+            (zr-erc-notifications-test--insert "bridge-bot" "project:me")
+            (should (= (length sent) 1))))))))
+
+(ert-deftest zr-erc-notifications-custom-callback-and-nickname-buttons ()
+  "Callback configuration filters custom buttons and preserves nickname buttons."
+  (dolist (callback '(custom-link-callback erc-button--perform-nick-popup))
+    (let ((zr-erc-notifications-skip-callbacks '(custom-link-callback)) sent)
+      (cl-letf (((symbol-function 'notifications-notify)
+                 (lambda (&rest options) (push options sent) 7)))
+        (zr-erc-notifications-test--with-module
+          (zr-erc-notifications-test--with-conversation "#c"
+            (add-hook 'erc-insert-modify-hook
+                      (lambda ()
+                        (save-excursion
+                          (goto-char (point-min))
+                          (search-forward "me:")
+                          (put-text-property (- (point) 3) (1- (point)) 'erc-callback callback)))
+                      -5 t)
+            (zr-erc-notifications-test--insert "bridge-bot" "me: hello")
+            (should (= (length sent) (if (eq callback 'custom-link-callback) 0 1)))
+            (setq-local zr-erc-notifications-skip-callbacks nil)
+            (setq sent nil)
+            (zr-erc-notifications-test--insert "bridge-bot" "me: hello")
+            (should (= (length sent) 1))))))))
+
+(ert-deftest zr-erc-notifications-native-url-callback-can-be-allowed ()
+  "Removing the native URL callback enables its nickname notifications."
+  (let (sent)
+    (cl-letf (((symbol-function 'notifications-notify)
+               (lambda (&rest options) (push options sent) 7)))
+      (zr-erc-notifications-test--with-module
+        (zr-erc-notifications-test--with-conversation "#c"
+          (setq-local zr-erc-notifications-skip-callbacks
+                      (remq 'browse-url-button-open-url zr-erc-notifications-skip-callbacks))
+          (zr-erc-notifications-test--insert "bridge-bot" "https://files.me.example/doc.pdf")
+          (should (= (length sent) 1)))))))
 
 (ert-deftest zr-erc-notifications-queries-and-native-filtering ()
   "Relay private messages notify; native skip predicates still suppress them."

@@ -192,7 +192,7 @@
       (let ((button (next-button (point-min) t)))
         (while button
           (push (plist-get (button-get button 'zr-erc-link-item) :type) types)
-          (should (eq (button-get button 'erc-callback) #'zr-erc-link--open-item))
+          (should (eq (button-get button 'erc-callback) #'zr-erc-link--file-callback))
           (should (equal (button-get button 'erc-data)
                          (list (button-get button 'zr-erc-link-item))))
           (should (eq (button-get button 'keymap) button-map))
@@ -439,7 +439,7 @@ Return the button's bounds.  By default, LABEL is the URL to open."
           (should (= (point) position)))))))
 
 (ert-deftest zr-erc-link-open-callbacks-limit-rule-and-url-actions ()
-  (dolist (callbacks '(nil (browse-url-button-open-url) (zr-erc-link--open-item)))
+  (dolist (callbacks '(nil (browse-url-button-open-url) (zr-erc-link--file-callback)))
     (with-temp-buffer
       (setq-local zr-erc-link-open-callbacks callbacks)
       (zr-erc-link-test--native-button "https://example.test/page")
@@ -553,9 +553,10 @@ Return the button's bounds.  By default, LABEL is the URL to open."
           (should (equal fetched (list (list (concat "https://example.test/" name) nil)))))))))
 
 (ert-deftest zr-erc-link-rule-buttons-support-native-activation ()
-  (dolist (item '((:type file :target "https://example.test/image.png")
-                  (:type command :target "/join #channel")
-                  (:type org :target "project:ABC")))
+  (pcase-dolist (`(,callback . ,item)
+                '((zr-erc-link--file-callback :type file :target "https://example.test/image.png")
+                  (zr-erc-link--command-callback :type command :target "/join #channel")
+                  (zr-erc-link--org-callback :type org :target "project:ABC")))
     (with-temp-buffer
       (insert "link")
       (zr-erc-link--buttonize (point-min) (point-max) item)
@@ -563,6 +564,7 @@ Return the button's bounds.  By default, LABEL is the URL to open."
             (origin (current-buffer))
             (current-prefix-arg '(4))
             calls)
+        (should (eq (button-get button 'erc-callback) callback))
         (setq buffer-read-only t)
         (cl-letf (((symbol-function 'zr-erc-link--fetch)
                    (lambda (value &rest _)

@@ -79,8 +79,34 @@ echoed messages.
 The default `zr-erc-message-tag-receive-remap` maps `draft/relaymsg` to
 `relaymsg`; tag selectors use the canonical name. Native mention/query
 detection and skip predicates remain in use. Channel messages without a
-mention do not start notifying merely
-because a rule sets `:notify t`.
+mention do not start notifying merely because a rule sets `:notify t`.
+
+`zr-erc-notifications-skip-callbacks` controls which button callbacks exclude
+nickname mentions from channel notifications. Its defaults are:
+
+```elisp
+'(browse-url-button-open-url
+  zr-erc-link--file-callback
+  zr-erc-link--command-callback
+  zr-erc-link--org-callback)
+```
+
+Only messages whose nickname matches all fall inside excluded buttons are
+suppressed. For example, if your nick is `me`,
+`https://bridge.me.example/forward.md` does not notify, while
+`me: https://bridge.me.example/forward.md` still does. Nickname buttons are
+not excluded. Remove a callback to allow that type's mentions, or use
+`(setq-local zr-erc-notifications-skip-callbacks nil)` to disable this filter
+in one buffer. Private messages keep their native notification behavior.
+
+Native URLs are also recognized with `browse-url-button-regexp` when ERC's
+button module is disabled. Enabled `erc-zr-link-mode` supplies its accepted
+rule ranges before notifications run, respecting selectors, rule order,
+overlaps and rewritten action targets. These typed ranges take precedence
+over native URL detection, so allowing file callbacks also allows file URLs.
+Rules run against message text before filling; tag-only links have no body
+ranges to exclude. Recognition never activates a link. Nickname matching
+keeps ERC's syntax table, and nickname highlighting is unchanged.
 
 Enable all three in an existing session:
 
@@ -136,7 +162,7 @@ The rules also support `setq-local` in a conversation buffer.
 
 | Setting | Default | Override |
 | --- | --- | --- |
-| `:notify` | `t` | `nil` suppresses matching notifications; history playback and own echoes are always suppressed. |
+| `:notify` | `t` | `nil` suppresses matching notifications; history, own echoes and configured callback filters still apply. |
 | `:urgency` | `normal` | `low`, `normal` or `critical`; `nil` resets to `normal`. |
 | `:group` | Network/server, target and urgency | A fixed Android notification category; `nil` restores the generated name. |
 | `:replaces-id` | Last notification ID for this conversation buffer | A backend ID to replace, or `nil` to create a new notification each time. |
@@ -726,11 +752,11 @@ credentials for its matches. Org and command rules do not inherit file
 settings. Keep matching rules in the list: a list containing only default
 entries does not create buttons.
 
-| `:type` | Action on RET/mouse-2 |
-| --- | --- |
-| `file` | Fetch an HTTP(S) target and open it in a separate Emacs buffer |
-| `command` | Execute the target as one ERC slash command in the clicked buffer |
-| `org` | Pass the target to `org-link-open-from-string` from `ol` |
+| `:type` | `erc-callback` | Action on RET/mouse-2 |
+| --- | --- | --- |
+| `file` | `zr-erc-link--file-callback` | Fetch an HTTP(S) target and open it in a separate Emacs buffer |
+| `command` | `zr-erc-link--command-callback` | Execute the target as one ERC slash command in the clicked buffer |
+| `org` | `zr-erc-link--org-callback` | Pass the target to `org-link-open-from-string` from `ol` |
 
 The default file rule recognizes common image and other file extensions.
 Ordinary URLs, including `file:` links, use ERC's native buttons and
@@ -764,9 +790,9 @@ An Org rule can also extract a target from surrounding text:
 
 `M-x zr-erc-link-open` activates the rule or native ERC button at point, or
 searches backward for the nearest one with an allowed `erc-callback`.
-`zr-erc-link-open-callbacks` defaults to
-`(browse-url-button-open-url zr-erc-link--open-item)`, so it opens native URLs
-and rule links while skipping nickname popups and other callbacks. Rule links
+`zr-erc-link-open-callbacks` defaults to `browse-url-button-open-url` and all
+three typed callbacks above, so it opens native URLs and rule links while
+skipping nickname popups and other callbacks. Rule links
 store their action in `erc-callback` and its arguments in `erc-data`, and use
 the same action for RET/mouse-2.
 

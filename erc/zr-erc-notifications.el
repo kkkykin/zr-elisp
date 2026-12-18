@@ -7,7 +7,8 @@
 ;; Enable `erc-zr-notifications-mode' alongside ERC's `match' and
 ;; `notifications' modules.  Recognize IRCv3 relay senders with Unicode or
 ;; reserved separators, suppress notifications for history playback and our
-;; own echoed messages, and configure settings with message selectors.
+;; own echoed messages, ignore channel mentions inside link buttons, and
+;; configure settings with message selectors.
 ;; Enabled display modules can format notification nicknames and bodies.
 ;; Android notifications use a stable group per network, target and urgency.
 ;; Loading this file does not enable any module.
@@ -16,6 +17,7 @@
 
 (require 'zr-erc-common)
 (require 'erc-desktop-notifications)
+(require 'browse-url)
 
 (defvar erc-zr-notifications-mode)
 
@@ -36,7 +38,8 @@ the original message, before display replacements; :rendered is the
 formatted body.
 Nil :selector matches every notification.  :notify defaults to t; nil
 suppresses matching notifications.  History playback and our own echoes
-are always suppressed.
+are always suppressed.  `zr-erc-notifications-skip-callbacks' also filters
+channel mentions found only inside selected link buttons.
 Urgency defaults to normal.  Android's default group includes the network
 or server, target and urgency.  An explicit :group overrides that name;
 use one fixed urgency for each explicit group because Android retains
@@ -48,6 +51,27 @@ change the conversation's default replacement ID.
 This option supports buffer-local values."
   :type 'sexp
   :group 'zr-erc-notifications)
+
+(defcustom zr-erc-notifications-skip-callbacks
+  '(browse-url-button-open-url zr-erc-link--file-callback
+    zr-erc-link--command-callback zr-erc-link--org-callback)
+  "ERC button callbacks whose nickname mentions do not notify in channels.
+Skip notifications only when all nickname matches in the message body
+belong to buttons using these callbacks.  Mentions outside these buttons
+and private messages keep their native behavior.  Nil disables this filter.
+Native URL ranges are also recognized without ERC's button module.
+Enabled link modules can supply ranges before their buttons are created
+through `zr-erc-notifications-callback-range-functions'.
+This option supports buffer-local values."
+  :type '(repeat function)
+  :group 'zr-erc-notifications)
+
+(defvar zr-erc-notifications-callback-range-functions nil
+  "Functions supplying link callback ranges before notification matching.
+Each function receives the narrowed message text and its `zr-erc-context',
+and returns a list of (BEGIN END CALLBACK) with zero-based offsets in that
+text.  Ranges override existing button properties and native URL detection.
+All functions run; earlier functions take precedence on overlapping ranges.")
 
 (defcustom zr-erc-notifications-format-functions nil
   "Functions tried to format an ERC notification's nickname and body.
@@ -170,11 +194,57 @@ Nested batches inherit their parent's history status.")
                      (format "ERC %s%s (%s)"
                              (if network (concat network " ") "") target urgency))))))
 
+(defun zr-erc-notifications--callback-only-mention-p (match)
+  "Return non-nil if MATCH mentions our nick only in excluded channel buttons."
+  (when (and zr-erc-notifications-skip-callbacks
+             (erc-match-opt-current-nick-p match)
+             (erc--target-channel-p erc--target))
+    (save-match-data
+      (let* ((text (buffer-substring (point-min) (point-max)))
+             (context (zr-erc-context erc--parsed-response))
+             (pattern (car (erc-match-traditional-data match)))
+             (position 0)
+             ranges urls excluded-mention other-mention)
+        (run-hook-wrapped
+         'zr-erc-notifications-callback-range-functions
+         (lambda (function)
+           (setq ranges (append ranges (funcall function text context)))
+           nil))
+        (when (memq 'browse-url-button-open-url zr-erc-notifications-skip-callbacks)
+          (let ((case-fold-search t))
+            (with-syntax-table (standard-syntax-table)
+              (while (string-match browse-url-button-regexp text position)
+                (push (cons (match-beginning 0) (match-end 0)) urls)
+                (setq position (match-end 0))))))
+        (setq position (- (erc-match-body-beg match) (point-min)))
+        (with-syntax-table erc-match-syntax-table
+          (while (and (not other-mention) (string-match pattern text position))
+            (let* ((begin (match-beginning 0))
+                   (end (match-end 0))
+                   (range (cl-find-if (lambda (range)
+                                        (and (<= (car range) begin)
+                                             (<= end (cadr range))))
+                                      ranges))
+                   (callback (get-text-property begin 'erc-callback text)))
+              (if (cond
+                   (range (memq (nth 2 range) zr-erc-notifications-skip-callbacks))
+                   (callback
+                    (and (memq callback zr-erc-notifications-skip-callbacks)
+                         (not (text-property-not-all begin end 'erc-callback callback text))))
+                   (t (cl-some (lambda (url)
+                                 (and (<= (car url) begin) (<= end (cdr url))))
+                               urls)))
+                  (setq excluded-mention t)
+                (setq other-mention t))
+              (setq position end)))
+          (and excluded-mention (not other-mention)))))))
+
 (defun zr-erc-notifications--skip-p (match)
-  "Suppress MATCH for history, our own echoes or disabled notification rules."
+  "Suppress MATCH for history, echoes, excluded button mentions or disabled rules."
   (or (zr-erc-notifications--history-p)
       (when-let* ((nick (erc-match-nick match)))
         (erc-current-nick-p nick))
+      (zr-erc-notifications--callback-only-mention-p match)
       (not (plist-get
             (zr-erc-notifications--settings
              (erc-match-nick match) (erc-match-get-message-body match))
@@ -247,7 +317,9 @@ Also apply the notification group on ANDROID."
 
 ;;;###autoload (autoload 'erc-zr-notifications-mode "zr-erc-notifications" nil t)
 (define-erc-module zr-notifications nil
-  "Recognize relay senders, suppress history and echoes, configure notifications.
+  "Recognize relay senders and configure notifications.
+Suppress history and our echoes.  Filter channel mentions with
+`zr-erc-notifications-skip-callbacks'.
 Use alongside ERC's `match' and `notifications' modules.  Android groups
 include the network, conversation and urgency unless overridden by a rule."
   ((unless (erc-get-hook "BATCH")
