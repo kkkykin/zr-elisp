@@ -191,7 +191,7 @@ When ONLY-RULE is non-nil, only consider that rule."
       (setq zr-erc-link--jobs (delq job zr-erc-link--jobs)))))
 
 (defun zr-erc-link--fail (job reason)
-  "Stop JOB with a concise REASON, without exposing its URL or credentials."
+  "Stop JOB and report REASON."
   (unless (zr-erc-link--job-done job)
     (setf (zr-erc-link--job-error job) reason)
     (zr-erc-link--cleanup job)
@@ -261,10 +261,11 @@ Return its possibly renamed path.  Leave non-images unchanged."
 (defun zr-erc-link--received (response error job)
   "Handle HTTP RESPONSE or ERROR for JOB."
   (unless (zr-erc-link--job-done job)
-    (condition-case nil
+    (condition-case err
         (progn
-          (when (or error (not (<= 200 (plist-get response :status) 299)))
-            (error "HTTP failure"))
+          (when error (error "%s" error))
+          (unless (<= 200 (plist-get response :status) 299)
+            (error "HTTP request failed (status %s)" (plist-get response :status)))
           (unless (zr-erc-link--job-destination job)
             (setf (zr-erc-link--job-raw job)
                   (zr-erc-link--image-suffix (zr-erc-link--job-raw job))))
@@ -283,7 +284,7 @@ Return its possibly renamed path.  Leave non-images unchanged."
             (zr-erc-link--open-file (zr-erc-link--job-raw job) (zr-erc-link--job-item job))
             (setf (zr-erc-link--job-raw job) nil)
             (zr-erc-link--cleanup job))))
-      (error (zr-erc-link--fail job "Request failed, response too large, or cannot open file")))))
+      (error (zr-erc-link--fail job (error-message-string err))))))
 
 (defun zr-erc-link--fetch (item &optional destination overwrite callback)
   "Fetch ITEM to open, save to DESTINATION, or pass to CALLBACK.
@@ -307,13 +308,13 @@ CALLBACK receives the downloaded file and ITEM, or nil and ITEM on failure."
            nil (concat "-" (zr-erc-link--file-name item))))
     (push job zr-erc-link--jobs)
     (add-hook 'kill-buffer-hook #'zr-erc-link--cleanup-buffer nil t)
-    (condition-case nil
+    (condition-case err
         (setf (zr-erc-link--job-request job)
               (zr-http-request
                (plist-get item :target) :options options :headers headers
                :output-file (zr-erc-link--job-raw job)
                :callback (lambda (response error) (zr-erc-link--received response error job))))
-      (error (zr-erc-link--fail job "Could not start the request")))
+      (error (zr-erc-link--fail job (error-message-string err))))
     job))
 
 (defun zr-erc-link--file-button-at-point ()

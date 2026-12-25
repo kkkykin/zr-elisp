@@ -917,10 +917,12 @@ live in `zr-erc-link-rules`. Omitted settings use these defaults:
 | `:max-bytes` | 67108864 | Maximum response body size in bytes (64 MiB) |
 | `:dir` | `"~/Downloads/"` | Initial directory offered when downloading |
 
-Responses larger than `:max-bytes` are rejected. Pending requests are canceled
-when the module is disabled or the ERC buffer is killed. Successfully fetched
-files remain independent of ERC scrollback and are retained when their file
-buffers are closed or replaced during image navigation. The shared temporary
+Responses larger than `:max-bytes` are rejected. Failures report the underlying
+request or file error, or the HTTP status code, in the echo area and `*Messages*`.
+Pending requests are canceled when the module is disabled or the ERC buffer is
+killed. Successfully fetched files remain independent of ERC scrollback and are
+retained when their file buffers are closed or replaced during image navigation.
+The shared temporary
 directory is created on first use and removed when Emacs exits. Saved downloads
 are retained.
 

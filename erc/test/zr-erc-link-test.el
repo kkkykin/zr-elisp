@@ -814,7 +814,7 @@ Return the button's bounds.  By default, LABEL is the URL to open."
         (progn
           (write-region "original" nil destination nil 'silent)
           (zr-erc-link--received nil "TLS handshake failed" job)
-          (should (zr-erc-link--job-error job))
+          (should (equal (zr-erc-link--job-error job) "TLS handshake failed"))
           (should-not (file-exists-p raw))
           (should (equal (zr-erc-link-test--read destination) "original")))
       (delete-directory directory t))))
@@ -839,11 +839,12 @@ Return the button's bounds.  By default, LABEL is the URL to open."
            (should (equal (zr-erc-link-test--read destination) (unibyte-string 98 105 110 97 114 121 0 102 105 108 101 255 10)))
            (should-not (file-exists-p (zr-erc-link--job-raw job))))
          ;; Failures never overwrite an existing destination.
-         (dolist (path '("/redirect" "/error"))
+         (pcase-dolist (`(,path . ,status) '(("/redirect" . 302) ("/error" . 500)))
            (let ((job (zr-erc-link--fetch (list :target (concat base path) :rule rule)
                                            destination t)))
              (zr-erc-link-test--wait (lambda () (zr-erc-link--job-done job)))
-             (should (zr-erc-link--job-error job))
+             (should (equal (zr-erc-link--job-error job)
+                            (format "HTTP request failed (status %s)" status)))
              (should (= 13 (length (zr-erc-link-test--read destination))))))
          (let ((job (zr-erc-link--fetch (list :target (concat base "/leak-count"))
                                          destination t)))
@@ -1034,7 +1035,7 @@ Return the button's bounds.  By default, LABEL is the URL to open."
           (progn
             (write-region "file contents\n" nil file nil 'silent)
             (zr-erc-link--received (list :status 200 :file file) nil job)
-            (should (zr-erc-link--job-error job))
+            (should (equal (zr-erc-link--job-error job) "Cannot open this file"))
             (should-not (file-exists-p file))
             (should-not (get-file-buffer file))
             (should-not zr-erc-link--jobs))
@@ -1068,7 +1069,7 @@ Return the button's bounds.  By default, LABEL is the URL to open."
          (let ((job (zr-erc-link--fetch item destination t)))
            (should (= (zr-http-request-max-bytes (zr-erc-link--job-request job)) 12))
            (zr-erc-link-test--wait (lambda () (zr-erc-link--job-done job)))
-           (should (zr-erc-link--job-error job))
+           (should (equal (zr-erc-link--job-error job) "HTTP response exceeds max-bytes"))
            (should (equal (zr-erc-link-test--read destination) "original")))
          ;; A specific rule can raise the inherited response limit.
          (setf (plist-get (cadr zr-erc-link-rules) :max-bytes) 13)
