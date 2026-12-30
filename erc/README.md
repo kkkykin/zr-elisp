@@ -19,7 +19,7 @@ Alternatively, configure ERC's module list before connecting:
 ```
 
 The other global module names are `zr-stitch`, `zr-completion`, `zr-link`,
-`zr-media` and `zr-notifications`.
+`zr-media`, `zr-notifications` and `zr-views`.
 After changing `erc-modules` in an existing session, run
 `M-x erc-update-modules` to enable listed global modules. If they are already
 enabled through this list or earlier configuration, changing rules takes
@@ -69,6 +69,99 @@ The reply test also exercises two ERC clients on an isolated local Ergo
 when `ZR_ERC_REPLY_TEST_PORT` names its listening port. The integration test
 also sends a Unicode `RELAYMSG`: configure the isolated Ergo with
 `server.casemapping: permissive` and `server.relaymsg.available-to-chanops: true`.
+
+## Message views and Speedbar
+
+`zr-erc-views` provides four message streams, inspired by Ement's mentions
+and notifications buffers. All four work in the single ordinary buffer
+`*ERC Views*` and directly in Speedbar:
+
+| View | Messages |
+| --- | --- |
+| Mentions | Incoming messages mentioning your current nickname, using ERC's word boundaries. |
+| Notifications | Incoming messages in open channels and queries, like Ement's default log for open rooms. |
+| Rules | Messages matching `zr-erc-views-rules`, including multiple senders and channels. |
+| Channel | Messages from one selected ERC channel or query buffer. |
+
+This notification stream is a message log, independent of desktop alerts
+and `zr-notifications` rules. It does not send system notifications.
+Own messages and marked history playback are excluded from mentions and
+notifications; they remain available in the rules and channel views.
+Server joins, parts and other protocol status lines are not collected.
+
+```elisp
+(require 'zr-erc-views)
+(erc-zr-views-mode 1)              ; Start collecting before messages arrive.
+;; Or add zr-views to erc-modules before connecting.
+
+(zr-erc-views)                    ; Ordinary buffer, initially mentions.
+;; Alternatively: M-x zr-erc-views-speedbar
+```
+
+In either display, `n`/`p` move down/up, `m` selects mentions, `N`
+notifications, `r` rules and `c` chooses one conversation. Speedbar retains
+its native `n`/`p` movement commands. `g` refreshes after changing rules. `RET`
+or clicking a message visits its original ERC text. If ERC has truncated
+the original or its buffer has been killed, navigation reports that the
+original is unavailable. Messages show their time, network/server,
+channel, sender and body, retaining explicit newlines and IRC text styles.
+Readers at the end follow new messages; readers elsewhere keep their place.
+
+`M-x zr-erc-views` and `M-x zr-erc-views-speedbar` enable collection if
+needed. A prefix argument prompts for the initial view. Speedbar also
+offers `ERC Mentions`, `ERC Notifications`, `ERC Rules` and `ERC Channel`
+in its Displays menu while the module is enabled. It uses Speedbar's
+normal frame/window settings, including `speedbar-prefer-window` in Emacs
+versions that provide it. Disabling `erc-zr-views-mode` removes the displays
+and hooks, releases history and returns an active ERC Speedbar to its
+previous display. Loading the library alone does not enable the module.
+
+Rules use the same `:selector` as other zr-erc modules. Conditions within
+a selector must all match; separate rules allow different sender/channel
+combinations. String fields are case-sensitive Emacs regexps, and tags use
+the common canonical names. For example:
+
+```elisp
+(setq zr-erc-views-rules
+      '((:selector (:sender "\\`noisy-bot\\'") :include nil :break t)
+        (:selector (:target "\\`#\\(?:emacs\\|catcat\\)\\'"
+                    :sender "\\`\\(?:alice\\|张三-[0-9]+/onebot\\)\\'"))
+        (:selector (:target "\\`#announcements\\'"))
+        (:selector (:tags (("+kind" . "\\`urgent\\'"))))))
+```
+
+A message starts excluded. Matching rules set `:include` (default `t`),
+later matches override it, and `:break t` stops processing. Nil rules
+select nothing. Changing rules and refreshing re-filters retained messages.
+`:sender`, `:body` and `:tags` describe the original message; `:rendered`
+is ERC's formatted message at insertion time.
+
+The shared history retains the latest `zr-erc-views-limit` messages
+(default 500) across all conversations. Collection starts on enable and
+does not import earlier buffer contents. Channel selection uses the actual
+buffer, so equally named channels on different connections stay separate.
+History batch tracking is per connection and supports nested `chathistory`
+and `znc.in/playback` batches; suppression requires server batch markers.
+
+`zr-erc-views-mention-functions` and
+`zr-erc-views-notification-functions` customize classification at arrival.
+Each predicate receives the common message context in the source ERC
+buffer, with additional `:own`, `:private` and `:visible` keys; any non-nil
+result selects the message. For a narrower notification stream:
+
+```elisp
+(setq zr-erc-views-notification-functions
+      '(zr-erc-views-mention-p zr-erc-views-private-p zr-erc-views-unseen-p))
+```
+
+These predicates also support buffer-local settings. Own messages and
+history are excluded before predicates run. Predicate changes affect
+future messages; rule changes also affect retained messages.
+
+```sh
+make test TEST_FILE=erc/test/zr-erc-views-test.el
+make check-parens byte-compile FILE=erc/zr-erc-views.el
+```
 
 ## Notifications
 
