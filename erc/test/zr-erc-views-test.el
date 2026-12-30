@@ -6,6 +6,7 @@
 (require 'cl-lib)
 (require 'erc-fill)
 (require 'zr-erc-views)
+(require 'zr-erc-display)
 
 (defmacro zr-erc-views-test--with-module (&rest body)
   "Enable collection for BODY and clean up its records and views."
@@ -64,7 +65,7 @@
             (when (or erc-zr-views-mode erc-match-mode
                       (get-buffer "*ERC Views*")
                       (assoc "ERC Mentions" speedbar-initial-expansion-mode-alist)
-                      (featurep 'zr-erc-notifications))
+                      (featurep 'zr-erc-notifications) (featurep 'zr-erc-display))
               (error "Loading enabled a module or view")))))
     (with-temp-buffer
       (should (zerop (call-process invocation-name nil t nil "-Q" "--batch"
@@ -189,6 +190,131 @@
           (should (eq (get-text-property (point) 'speedbar-function)
                       #'zr-erc-views--speedbar-button)))))))
 
+(ert-deftest zr-erc-views-display-rules-preserve-original-selection ()
+  (zr-erc-views-test--with-module
+    (zr-erc-views-test--with-conversation "#one"
+      (let ((zr-erc-display-rules
+             '((:selector (:sender "^bot$" :target "^#one$"
+                           :tags (("+kind" . "^urgent$")))
+                :source rendered :regexp "^<bot>" :replace-sender "Alias")
+               (:source body :regexp "me:" :replace-text "")
+               (:source body :regexp "\\[same\\]" :replace-text "[shown]")
+               (:source rendered :regexp "same" :replace-text "overlap")
+               (:source body :regexp "stop" :replace-text "done" :break t)
+               (:source body :regexp "tail" :replace-text "wrong")))
+            (zr-erc-views-rules '((:selector (:sender "^bot$" :body "^me:")))))
+        (erc-zr-display-mode 1)
+        (let* ((message (zr-erc-views-test--insert
+                         "bot" "me: [same] and [same] stop tail" "+kind=urgent"))
+               (label (zr-erc-views--label message))
+               (original (buffer-string)))
+          (should (string-search "<Alias>\n [shown] and [shown] done tail" label))
+          (should-not (string-search "overlap" label))
+          (should (equal (zr-erc-views--selected 'mentions) (list message)))
+          (should (equal (zr-erc-views--selected 'rules) (list message)))
+          (should (equal (plist-get (zr-erc-views--message-context message) :sender) "bot"))
+          (with-temp-buffer
+            (zr-erc-views-mode)
+            (zr-erc-views--render 'mentions)
+            (should (string-search "<Alias>" (buffer-string))))
+          (with-temp-buffer
+            (speedbar-mode)
+            (zr-erc-views--render 'mentions t)
+            (should (string-search "[shown] and [shown]" (buffer-string))))
+          (should (equal (buffer-string) original)))))))
+
+(ert-deftest zr-erc-views-display-refresh-is-local-and-toggleable ()
+  (save-window-excursion
+    (zr-erc-views-test--with-module
+      (zr-erc-views-test--with-conversation "#one"
+        (let* ((source (current-buffer))
+               (message (zr-erc-views-test--insert "bot" "me: original"))
+               (view (zr-erc-views 'mentions)))
+          (with-current-buffer source
+            (setq-local zr-erc-display-rules
+                        '((:source sender :replace-sender "First")
+                          (:source body :replace-text "formatted")))
+            (erc-zr-display-mode 1))
+          (should (string-search "<First>\nformatted" (buffer-string)))
+          (with-current-buffer source
+            (setq-local zr-erc-display-rules
+                        '((:source sender :replace-sender "Second")
+                          (:source body :replace-text "")))
+            (zr-erc-display-refresh))
+          (should (string-search "<Second>\n\n" (buffer-string)))
+          (with-current-buffer source (erc-zr-display-mode -1))
+          (should (string-search "<bot>\nme: original" (buffer-string)))
+          (should (eq (current-buffer) view))
+          (zr-erc-views-test--with-conversation "#two"
+            (setq-local zr-erc-display-rules '((:source sender :replace-sender "Unused")))
+            (let ((other (zr-erc-views-test--insert "bot" "me: other")))
+              (should (string-search "<bot>" (zr-erc-views--label other)))))
+          (should (zr-erc-views--message-mention message)))))))
+
+(ert-deftest zr-erc-views-display-rendered-matches-project-through-filling ()
+  (zr-erc-views-test--with-module
+    (zr-erc-views-test--with-conversation "#one"
+      (let ((erc-fill-column 22)
+            (zr-erc-display-rules
+             '((:source rendered :regexp "\\[one\\]" :replace-text "[ONE]")
+               (:source body :regexp "\\[two\\]" :replace-text "[TWO]"))))
+        ;; A trailing timestamp must not become part of the projected body.
+        (add-hook 'erc-insert-modify-hook
+                  (lambda ()
+                    (goto-char (1- (point-max)))
+                    (insert (propertize " 12:34" 'field 'erc-timestamp)))
+                  75 t)
+        (erc-zr-display-mode 1)
+        (let* ((body "me: [one] words that wrap [two]\nexplicit newline\n")
+               (message (zr-erc-views-test--insert "bot" body))
+               (context (zr-erc-views--message-context message))
+               (label (zr-erc-views--label message)))
+          (should (string-search "\n" (plist-get context :rendered-body)))
+          (should-not (string-search "12:34" (plist-get context :rendered-body)))
+          (should (string-search "me: [ONE] words that wrap [TWO]\nexplicit newline\n" label))
+          (should (equal (zr-erc-views--message-body message) body)))))))
+
+(ert-deftest zr-erc-views-narrow-windows-wrap-and-resize-without-filling ()
+  (save-window-excursion
+    (let ((truncate-partial-width-windows t))
+      (zr-erc-views-test--with-module
+        (zr-erc-views-test--with-conversation "#one"
+          (let* ((body (concat "me: " (make-string 90 ?x) "\n显式换行"))
+                 (message (zr-erc-views-test--insert "bot" body))
+                 (window (split-window (selected-window) 28 'right)))
+            (dolist (frontend '(ordinary speedbar))
+              (with-temp-buffer
+                (if (eq frontend 'ordinary)
+                    (progn (zr-erc-views-mode) (zr-erc-views--render 'mentions))
+                  (speedbar-mode)
+                  (let ((speedbar-buffer (current-buffer))
+                        (speedbar-initial-expansion-list-name "ERC Mentions"))
+                    (zr-erc-views--speedbar-sync)))
+                (set-window-buffer window (current-buffer))
+                (with-selected-window window
+                  (goto-char (point-min))
+                  (search-forward "me: ")
+                  (beginning-of-line)
+                  (let ((start (point)) (end (line-end-position))
+                        (text (buffer-string)))
+                    (vertical-motion 1 window)
+                    (should (< start (point) end))
+                    (should (eq (get-text-property (point) 'zr-erc-views-message) message))
+                    (let ((narrow-end (point)))
+                      (window-resize window 6 t)
+                      (goto-char start)
+                      (vertical-motion 1 window)
+                      (should (> (point) narrow-end))
+                      (window-resize window -6 t))
+                    (should (equal (buffer-string) text))
+                    (should (string-search body (buffer-substring-no-properties
+                                                (point-min) (point-max))))))
+                (when (eq frontend 'speedbar)
+                  (let ((speedbar-buffer (current-buffer))
+                        (speedbar-initial-expansion-list-name "buffers"))
+                    (zr-erc-views--speedbar-sync))
+                  (should truncate-partial-width-windows))))))))))
+
 (ert-deftest zr-erc-views-expired-originals-do-not-jump-to-another-message ()
   (zr-erc-views-test--with-module
     (zr-erc-views-test--with-conversation "#one"
@@ -240,6 +366,79 @@
           (should (string-search "me: hello" (buffer-string)))
           (should (eq (current-buffer) buffer)))))))
 
+(ert-deftest zr-erc-views-default-view-and-explicit-selection ()
+  (save-window-excursion
+    (let ((speedbar-prefer-window t)
+          (speedbar-verbosity-level 0))
+      (unwind-protect
+          (zr-erc-views-test--with-module
+            (zr-erc-views-test--with-conversation "#one"
+              (zr-erc-views-test--insert "bot" "me: hello")
+              (setq zr-erc-views-rules '((:selector (:sender "^bot$"))))
+              (let ((buffer (zr-erc-views)))
+                (should (eq zr-erc-views--view 'rules))
+                (should (string-search "me: hello" (buffer-string)))
+                (zr-erc-views-speedbar)
+                (should (eq (zr-erc-views--speedbar-view) 'rules))
+                (let ((zr-erc-views-default-view 'notifications))
+                  (zr-erc-views)
+                  (should (eq (current-buffer) buffer))
+                  (should (eq zr-erc-views--view 'notifications))
+                  (zr-erc-views-speedbar)
+                  (should (eq (zr-erc-views--speedbar-view) 'notifications))
+                  (zr-erc-views-speedbar 'mentions)
+                  (should (eq (zr-erc-views--speedbar-view) 'mentions))
+                  (zr-erc-views 'mentions)
+                  (should (eq zr-erc-views--view 'mentions))))))
+        (speedbar-window-mode -1)))))
+
+(ert-deftest zr-erc-views-body-limit-preserves-full-message-and-formatting ()
+  (save-window-excursion
+    (zr-erc-views-test--with-module
+      (zr-erc-views-test--with-conversation "#one"
+        (let* ((body (concat "me: \2中文\2 " (make-string 340 ?x) "\nimportant-tail"))
+               (zr-erc-views-rules '((:selector (:body "important-tail"))))
+               (zr-erc-display-rules
+                '((:source sender :replace-sender "Alias")
+                  (:source body :regexp "important-tail" :replace-text "shown-tail"))))
+          (erc-zr-display-mode 1)
+          (let* ((message (zr-erc-views-test--insert "bot" body))
+                 (source (current-buffer))
+                 (original (buffer-string)))
+            (dolist (limit '(300 12 1 0 nil))
+              (let ((zr-erc-views-message-max-length limit)
+                    (expected (pcase limit
+                                (300 (concat "me: 中文 " (make-string 292 ?x) "…"))
+                                (12 "me: 中文 xxxx…")
+                                (1 "…") (0 "")
+                                (_ (concat "me: 中文 " (make-string 340 ?x) "\nshown-tail")))))
+                (dolist (frontend '(ordinary speedbar))
+                  (with-temp-buffer
+                    (if (eq frontend 'ordinary) (zr-erc-views-mode) (speedbar-mode))
+                    (zr-erc-views--render 'rules (eq frontend 'speedbar))
+                    (let* ((start (text-property-any (point-min) (point-max)
+                                                    'zr-erc-views-message message))
+                           (end (1- (next-single-property-change
+                                     start 'zr-erc-views-message nil (point-max)))))
+                      (goto-char start)
+                      (should (search-forward "<Alias>" (line-end-position) t))
+                      (forward-line)
+                      (should (equal (buffer-substring-no-properties (point) end) expected))
+                      (when (or (null limit) (> limit 6))
+                        (search-forward "中文" end t)
+                        (should (memq 'erc-bold-face
+                                      (get-text-property (match-beginning 0) 'face))))
+                      (if (eq frontend 'speedbar)
+                          (should (eq (get-text-property start 'speedbar-token) message))
+                        (goto-char start)
+                        (zr-erc-views-visit)
+                        (should (eq (current-buffer) source))
+                        (should (= (point) (zr-erc-views--message-marker message)))))))))
+            (should (equal (zr-erc-views--message-body message) body))
+            (should (equal (zr-erc-views--selected 'rules) (list message)))
+            (should (equal (zr-erc-views--selected 'mentions) (list message)))
+            (should (equal (buffer-string) original))))))))
+
 (ert-deftest zr-erc-views-refresh-preserves-offset-after-pruning ()
   (zr-erc-views-test--with-module
     (zr-erc-views-test--with-conversation "#one"
@@ -274,7 +473,7 @@
                     erc-channel-topic "")
               (let ((source (current-buffer)))
                 (zr-erc-views-test--insert "alice" "me: hello")
-                (zr-erc-views-speedbar)
+                (zr-erc-views-speedbar 'mentions)
                 (should (eq (current-buffer) speedbar-buffer))
                 (should (eq (key-binding (kbd "RET")) #'zr-erc-views-visit))
                 (should (string-search "me: hello" (buffer-string)))
@@ -291,6 +490,14 @@
                 (should (eq (get-text-property (point) 'zr-erc-views-id)
                             (zr-erc-views--message-id (car zr-erc-views--messages))))
                 (speedbar-get-focus)
+                (with-current-buffer source
+                  (setq-local zr-erc-display-rules
+                              '((:source sender :replace-sender "Alias")
+                                (:source body :replace-text "view body")))
+                  (erc-zr-display-mode 1))
+                (should (string-search "<Alias>\nview body" (buffer-string)))
+                (with-current-buffer source (erc-zr-display-mode -1))
+                (should (string-search "<alice>\nme: hello" (buffer-string)))
                 (call-interactively (key-binding (kbd "N")))
                 (should (equal speedbar-initial-expansion-list-name "ERC Notifications"))
                 (zr-erc-views-rules)

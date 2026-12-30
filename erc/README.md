@@ -94,8 +94,26 @@ Server joins, parts and other protocol status lines are not collected.
 (erc-zr-views-mode 1)              ; Start collecting before messages arrive.
 ;; Or add zr-views to erc-modules before connecting.
 
-(zr-erc-views)                    ; Ordinary buffer, initially mentions.
+(zr-erc-views)                    ; Ordinary buffer, initially rules.
 ;; Alternatively: M-x zr-erc-views-speedbar
+```
+
+`zr-erc-views-default-view` selects the initial view for both commands and
+defaults to `rules`. Set it to `mentions`, `notifications` or `channel` to
+choose another default. Explicit view arguments and prefix selection take
+precedence.
+
+`zr-erc-views-message-max-length` defaults to 300 characters per message
+body in both displays, including an ellipsis when shortened. The limit
+applies after IRC styling and `zr-display` formatting; it excludes the
+metadata header. Nil displays the complete body; zero hides the body.
+Truncation affects display only: rules, mentions, retained history and
+original-message navigation keep the full message. Change the option and
+press `g` to update retained previews.
+
+```elisp
+(setq zr-erc-views-default-view 'rules
+      zr-erc-views-message-max-length 300) ; Set to nil for unlimited bodies.
 ```
 
 In either display, `n`/`p` move down/up, `m` selects mentions, `N`
@@ -106,6 +124,25 @@ the original or its buffer has been killed, navigation reports that the
 original is unavailable. Messages show their time, network/server,
 channel, sender and body, retaining explicit newlines and IRC text styles.
 Readers at the end follow new messages; readers elsewhere keep their place.
+
+Both displays wrap visually to their own window widths, including narrow
+side windows. Resizing a window changes wrapping without inserting newlines
+or copying the source conversation's filled line breaks.
+
+When `erc-zr-display-mode` is enabled in a source channel or query, its
+current `zr-erc-display-rules` also format that conversation's messages in
+both views. Nickname replacement, repeated body replacements, hidden text,
+rule ordering, overlaps and `:break` follow the same rules as chat display.
+Sender and tag sources can rename the nickname; body and rendered sources
+can replace or hide body text. Rendered matches use the original ERC message
+and are mapped onto the unfilled view body, excluding trailing timestamps.
+Mentions and view-rule selectors continue to use the original message.
+
+Changing source rules and running `M-x zr-erc-display-refresh` updates
+existing views; enabling or disabling the source display mode also refreshes
+them. `g` in a view applies the current source settings. The two libraries
+can be loaded independently and enabled in either order. Formatting runs in
+the live source conversation through `zr-erc-views-format-functions`.
 
 `M-x zr-erc-views` and `M-x zr-erc-views-speedbar` enable collection if
 needed. A prefix argument prompts for the initial view. Speedbar also

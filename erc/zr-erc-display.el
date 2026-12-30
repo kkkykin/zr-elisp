@@ -4,7 +4,7 @@
 ;;; Commentary:
 ;; Enable `erc-zr-display-mode' to rename speakers or replace captured text.
 ;; Overlays leave messages and identities intact.
-;; Enabled `zr-notifications' uses the same rules for notification display.
+;; Enabled `zr-notifications' and `zr-views' use the same display rules.
 ;; Use `erc-fill-wrap-mode' with `erc-fill-wrap-merge' nil for visual wrapping.
 ;;; Code:
 (require 'zr-erc-common)
@@ -48,12 +48,17 @@ Input overlays refresh on edits only when input rules are configured;
 point movement never changes the display.  Disabling the mode removes
 overlays in both history and input, preserving the original text and labels.
 When `zr-notifications' is enabled, these rules also format notification
-nicknames and bodies in this conversation.
+nicknames and bodies in this conversation.  Enabled `zr-views' uses these
+rules in both its ordinary buffer and Speedbar, retaining original selectors.
 Nil disables display changes.  This option supports buffer-local values."
   :type 'sexp :group 'zr-erc-display)
 
 (defvar zr-erc-notifications-format-functions nil)
 (defvar zr-erc-reply-preview-functions nil)
+(defvar zr-erc-views-format-functions nil)
+(defvar zr-erc-display-refresh-hook nil
+  "Hook run in an ERC conversation after refreshing its display rules.
+Auxiliary views can update their displayed messages from this hook.")
 
 (defun zr-erc-display--replacement (replacement context value)
   "Evaluate REPLACEMENT using CONTEXT and match data for VALUE."
@@ -348,6 +353,39 @@ Return (START END TEXT) entries in rule, source and match order."
     (list (or (plist-get result :sender) nick)
           (zr-erc-display--replace-text text result context))))
 
+(defun zr-erc-display--views (nick text context)
+  "Format view NICK and TEXT using the original message CONTEXT.
+Project rendered-source body matches back onto the unfilled view body.
+Use the same whole-body verification and overlap handling as chat display."
+  (when-let* ((result (zr-erc-display--match context)))
+    (let ((body (plist-get context :rendered-body))
+          (offset (plist-get context :rendered-body-start))
+          items)
+      (save-match-data
+        ;; ERC filling can remove a body's trailing whitespace entirely.
+        ;; Restore that run only for correspondence with the unfilled view.
+        (let ((mapped-body
+               (and body (concat body
+                                 (unless (string-match-p "[ \t\n]\\'" body)
+                                   (substring text (string-match "[ \t\n]*\\'" text)))))))
+          (dolist (item (or (plist-get result :texts)
+                           (and (plist-get result :text) (list result))))
+            (if (eq (plist-get item :source) 'rendered)
+                (when (and body offset
+                           (<= offset (plist-get item :begin) (plist-get item :end)
+                               (+ offset (length body))))
+                  (push (list :source 'body :value mapped-body :text (plist-get item :text)
+                              :begin (- (plist-get item :begin) offset)
+                              :end (- (plist-get item :end) offset))
+                        items))
+              (push item items)))))
+      (list (or (plist-get result :sender) nick)
+            ;; Add ERC's separator newline for the existing body mapper,
+            ;; then remove only that separator, retaining explicit newlines.
+            (substring (zr-erc-display--replace-text
+                        (concat text "\n") (list :texts (nreverse items)) context)
+                       0 -1)))))
+
 (defun zr-erc-display--reply-preview (summary)
   "Format reply SUMMARY using the original message's display rules."
   (when-let* ((context (get-text-property 0 'zr-erc-reply-speaker-context summary))
@@ -451,23 +489,26 @@ Return (START END TEXT) entries in rule, source and match order."
       (if (zr-erc-display--input-rules-p)
           (add-hook 'after-change-functions #'zr-erc-display--input-changed nil t)
         (remove-hook 'after-change-functions #'zr-erc-display--input-changed t))
-      (zr-erc-display--render-input))))
+      (zr-erc-display--render-input)))
+  (run-hooks 'zr-erc-display-refresh-hook))
 
 ;;;###autoload (autoload 'erc-zr-display-mode "zr-erc-display" nil t)
 (define-erc-module zr-display nil
   "Apply name and text replacements in this buffer using overlays.
 Enabling refreshes retained history and explicitly configured input rules;
 disabling restores the original display.
-Also format this conversation's `zr-notifications' and `zr-reply' previews.
+Also format this conversation's notifications, reply previews and zr-views.
 No reconnect or channel rejoin is needed.  When `erc-fill-wrap-mode' is
 active, also update its indentation to match the displayed text."
   ((add-hook 'zr-erc-notifications-format-functions #'zr-erc-display--notification nil t)
    (add-hook 'zr-erc-reply-preview-functions #'zr-erc-display--reply-preview nil t)
+   (add-hook 'zr-erc-views-format-functions #'zr-erc-display--views nil t)
    (add-hook 'erc-insert-post-hook #'zr-erc-display--insert 85 t)
    (add-hook 'erc-send-post-hook #'zr-erc-display--refill-wrap 85 t)
    (zr-erc-display-refresh))
   ((remove-hook 'zr-erc-notifications-format-functions #'zr-erc-display--notification t)
    (remove-hook 'zr-erc-reply-preview-functions #'zr-erc-display--reply-preview t)
+   (remove-hook 'zr-erc-views-format-functions #'zr-erc-display--views t)
    (remove-hook 'erc-insert-post-hook #'zr-erc-display--insert t)
    (remove-hook 'erc-send-post-hook #'zr-erc-display--refill-wrap t)
    (zr-erc-display-refresh))

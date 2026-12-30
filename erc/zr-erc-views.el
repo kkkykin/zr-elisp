@@ -10,6 +10,8 @@
 ;; for Speedbar.  Both offer mentions, notifications, rules and channel
 ;; views.  Notifications, like Ement's default log, include incoming
 ;; messages in open conversations; this is independent of desktop alerts.
+;; Source conversations with zr-display enabled also format these views.
+;; Both displays wrap visually to their own window widths.
 ;; Loading the library does not enable collection or open a window.
 
 ;;; Code:
@@ -23,6 +25,22 @@
 (defgroup zr-erc-views nil
   "ERC message streams in an ordinary buffer or Speedbar."
   :group 'erc)
+
+(defcustom zr-erc-views-default-view 'rules
+  "Initial view for `zr-erc-views' and `zr-erc-views-speedbar'.
+An explicit VIEW argument or a prefix argument can select another view."
+  :type '(choice (const rules) (const mentions) (const notifications) (const channel))
+  :group 'zr-erc-views)
+
+(defcustom zr-erc-views-message-max-length 300
+  "Maximum displayed body length in characters for each message.
+Both frontends apply this limit after IRC styling and display formatting.
+A shortened body ends with an ellipsis, counted within the limit.  The
+metadata header is not counted.  Nil displays the whole body; zero hides
+the body.  Retained messages, selectors and original-message navigation
+always use the complete message.  Refresh a view after changing this option."
+  :type '(choice (natnum :tag "Maximum characters") (const :tag "Unlimited" nil))
+  :group 'zr-erc-views)
 
 (defcustom zr-erc-views-limit 500
   "Maximum number of messages retained across all conversations.
@@ -60,12 +78,26 @@ These predicates do not send desktop notifications or depend on ERC's
 notifications module.  Classification happens when a message arrives."
   :type 'hook :group 'zr-erc-views)
 
+(defcustom zr-erc-views-format-functions nil
+  "Functions tried to format a view's nickname and message body.
+Each receives NICK, the body with IRC styles interpreted, and the original
+message context in its live source conversation.  Return (NICK BODY) to
+use for display, or nil to try the next function.  The context also contains
+:rendered-body and :rendered-body-start, describing ERC's formatted body
+and its zero-based offset in :rendered before display replacements.
+Enabled `erc-zr-display-mode' installs a buffer-local formatter.
+Formatting runs on refresh and does not change message classification,
+rule selectors, or the source text."
+  :type 'hook :group 'zr-erc-views)
+
+(defvar zr-erc-display-refresh-hook nil)
+
 (defvar erc-zr-views-mode)
 (defvar zr-erc-views--messages nil)
 (defvar zr-erc-views--timer nil)
 (defvar zr-erc-views--channel nil)
 (defvar zr-erc-views--previous-display nil)
-(defvar-local zr-erc-views--view 'mentions)
+(defvar-local zr-erc-views--view zr-erc-views-default-view)
 (defvar-local zr-erc-views--batches nil)
 (defvar-local zr-erc-views--speedbar-settings nil)
 
@@ -173,22 +205,29 @@ OUTGOING means the local send hook is calling us."
                (parsed (unless outgoing erc-message-parsed))
                (command (and parsed (erc-response.command parsed))))
           (when (or outgoing (member command '("PRIVMSG" "NOTICE")))
-            (let* ((rendered (string-trim-right (buffer-substring-no-properties
-                                                 (point-min) (point-max))))
+            (let* ((rendered (buffer-substring-no-properties (point-min) (point-max)))
                    (context (zr-erc-context parsed rendered))
                    (sender (if outgoing (erc-current-nick)
                              (plist-get context :sender)))
                    (own (or outgoing (and sender (erc-current-nick-p sender))))
-                   (body (if outgoing
-                             (progn
-                               (goto-char (point-min))
-                               (when-let* ((prefix (erc--check-msg-prop 'erc--pfx)))
-                                 (let ((erc--ctcp-action-speaker-in-prefix-p t))
-                                   (funcall prefix)))
-                               (string-trim-right (buffer-substring-no-properties
-                                                   (point) (point-max))))
-                           (plist-get context :body)))
+                   (body-start
+                    (progn
+                      (goto-char (point-min))
+                      (when-let* ((prefix (erc--check-msg-prop 'erc--pfx)))
+                        (let ((erc--ctcp-action-speaker-in-prefix-p t))
+                          (funcall prefix)))
+                      (point)))
+                   (body-end (1- (point-max)))
+                   (body-end
+                    (if (and (> body-end body-start)
+                             (eq (get-text-property (1- body-end) 'field) 'erc-timestamp))
+                        (previous-single-property-change body-end 'field nil body-start)
+                      body-end))
+                   (rendered-body (buffer-substring-no-properties body-start body-end))
+                   (body (if outgoing rendered-body (plist-get context :body)))
                    (context (append (list :sender sender :body body :own own
+                                          :rendered-body rendered-body
+                                          :rendered-body-start (- body-start (point-min))
                                           :action (erc--check-msg-prop 'erc--ctcp 'ACTION)
                                           :target (erc-target)
                                           :private (erc-query-buffer-p)
@@ -272,15 +311,30 @@ OUTGOING means the local send hook is calling us."
                            (string-suffix-p "\1" body))
                       (concat "* " (substring body 8 -1)))
                      ((plist-get context :action) (concat "* " body))
-                     (t body))))
+                     (t body)))
+         (body (zr-erc-views--body body))
+         (nick (plist-get context :sender))
+         (source (marker-buffer (zr-erc-views--message-marker message)))
+         (formatted (when (buffer-live-p source)
+                      (with-current-buffer source
+                        (save-match-data
+                          (run-hook-with-args-until-success
+                           'zr-erc-views-format-functions nick body context)))))
+         (nick (if formatted (car formatted) nick))
+         (body (if formatted (cadr formatted) body))
+         (body (if (and zr-erc-views-message-max-length
+                        (> (length body) zr-erc-views-message-max-length))
+                   (if (zerop zr-erc-views-message-max-length) ""
+                     (concat (substring body 0 (1- zr-erc-views-message-max-length)) "…"))
+                 body)))
     (concat
      (propertize
       (format "%s %s %s <%s>"
               (format-time-string "%H:%M" (zr-erc-views--message-time message))
               (or (plist-get context :network) (plist-get context :server) "ERC")
-              (plist-get context :target) (plist-get context :sender))
+              (plist-get context :target) nick)
       'face 'bold)
-     "\n" (zr-erc-views--body body))))
+     "\n" body)))
 
 (defun zr-erc-views--visit (message)
   "Visit MESSAGE's original text, rejecting expired or truncated sources."
@@ -393,7 +447,7 @@ new messages; readers elsewhere keep their message and window position."
 
 (define-derived-mode zr-erc-views-mode special-mode "ERC Views"
   "Display an ERC message stream; RET visits the original message."
-  (setq-local truncate-lines nil word-wrap t))
+  (setq-local truncate-lines nil truncate-partial-width-windows nil word-wrap t))
 
 (defvar zr-erc-views-speedbar-key-map
   (let ((map (speedbar-make-specialized-keymap)))
@@ -422,13 +476,15 @@ new messages; readers elsewhere keep their message and window position."
       (if-let* ((view (zr-erc-views--speedbar-view)))
           (progn
             (unless zr-erc-views--speedbar-settings
-              (setq zr-erc-views--speedbar-settings (list truncate-lines word-wrap)))
-            (setq-local truncate-lines nil word-wrap t)
+              (setq zr-erc-views--speedbar-settings
+                    (list truncate-lines word-wrap truncate-partial-width-windows)))
+            (setq-local truncate-lines nil truncate-partial-width-windows nil word-wrap t)
             (use-local-map zr-erc-views-speedbar-key-map)
             (zr-erc-views--render view t))
         (when zr-erc-views--speedbar-settings
           (setq-local truncate-lines (car zr-erc-views--speedbar-settings)
-                      word-wrap (cadr zr-erc-views--speedbar-settings))
+                      word-wrap (cadr zr-erc-views--speedbar-settings)
+                      truncate-partial-width-windows (nth 2 zr-erc-views--speedbar-settings))
           (setq zr-erc-views--speedbar-settings nil))))))
 
 ;;;###autoload
@@ -489,13 +545,15 @@ new messages; readers elsewhere keep their message and window position."
 ;;;###autoload
 (defun zr-erc-views (&optional view)
   "Show VIEW in the single ordinary buffer *ERC Views*.
-VIEW is mentions (default), notifications, rules or channel.  With a
-prefix argument, prompt for it.  Enable collection if needed."
+VIEW is rules, mentions, notifications or channel, defaulting to
+`zr-erc-views-default-view'.  With a prefix argument, prompt for it.
+Enable collection if needed."
   (interactive (list (when current-prefix-arg
                        (intern (completing-read "ERC view: "
                                                 '("mentions" "notifications" "rules" "channel")
-                                                nil t)))))
-  (setq view (or view 'mentions))
+                                                nil t nil nil
+                                                (symbol-name zr-erc-views-default-view))))))
+  (setq view (or view zr-erc-views-default-view))
   (unless (assq view zr-erc-views--displays) (user-error "Unknown ERC view: %s" view))
   (when (and (eq view 'channel) (not (buffer-live-p zr-erc-views--channel)))
     (zr-erc-views--choose-channel))
@@ -511,13 +569,15 @@ prefix argument, prompt for it.  Enable collection if needed."
 ;;;###autoload
 (defun zr-erc-views-speedbar (&optional view)
   "Show VIEW's message stream in Speedbar, enabling collection if needed.
-VIEW defaults to mentions.  With a prefix argument, prompt for it.
+VIEW defaults to `zr-erc-views-default-view'.  With a prefix argument,
+prompt for it.
 Use Speedbar's own window/frame preference and preserve other displays."
   (interactive (list (when current-prefix-arg
                        (intern (completing-read "ERC view: "
                                                 '("mentions" "notifications" "rules" "channel")
-                                                nil t)))))
-  (setq view (or view 'mentions))
+                                                nil t nil nil
+                                                (symbol-name zr-erc-views-default-view))))))
+  (setq view (or view zr-erc-views-default-view))
   (unless (assq view zr-erc-views--displays) (user-error "Unknown ERC view: %s" view))
   (when (and (eq view 'channel) (not (buffer-live-p zr-erc-views--channel)))
     (zr-erc-views--choose-channel))
@@ -540,6 +600,7 @@ Disabling removes hooks and releases the shared history and markers."
    (erc-buffer-do #'zr-erc-views--setup)
    (add-hook 'erc-insert-post-hook #'zr-erc-views--remember 90)
    (add-hook 'erc-send-post-hook #'zr-erc-views--sent 90)
+   (add-hook 'zr-erc-display-refresh-hook #'zr-erc-views-refresh)
    (dolist (display zr-erc-views--displays)
      (speedbar-add-expansion-list
       (list (cdr display) 'zr-erc-views-speedbar-menu-items
@@ -551,6 +612,7 @@ Disabling removes hooks and releases the shared history and markers."
    (erc-buffer-do #'zr-erc-views--setup)
    (remove-hook 'erc-insert-post-hook #'zr-erc-views--remember)
    (remove-hook 'erc-send-post-hook #'zr-erc-views--sent)
+   (remove-hook 'zr-erc-display-refresh-hook #'zr-erc-views-refresh)
    (when zr-erc-views--timer (cancel-timer zr-erc-views--timer))
    (setq zr-erc-views--timer nil)
    (mapc #'zr-erc-views--forget zr-erc-views--messages)
