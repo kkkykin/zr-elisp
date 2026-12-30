@@ -1,4 +1,4 @@
-;;; zr-erc-views.el --- Message views for ERC and Speedbar -*- lexical-binding: t; -*-
+;;; zr-erc-views.el --- ERC message views in Speedbar -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "31.1"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -6,16 +6,15 @@
 ;;; Commentary:
 
 ;; Enable `erc-zr-views-mode' to collect conversation messages.  Use
-;; `zr-erc-views' for a single ordinary buffer, or `zr-erc-views-speedbar'
-;; for Speedbar.  Both offer mentions, notifications and rules
-;; views.  Notifications, like Ement's default log, include incoming
+;; `zr-erc-views' to show mentions, notifications and rules in Speedbar.
+;; Notifications, like Ement's default log, include incoming
 ;; messages in open conversations; this is independent of desktop alerts.
 ;; Source conversations with zr-display enabled also format these views.
 ;; Native ERC and zr-link buttons retain their original callback targets.
-;; Both displays wrap visually to their own window widths.
-;; The ordinary buffer keeps an input draft.  Sending from a message uses
-;; its conversation; otherwise confirm the latest visible message's target.
-;; M-RET replies through the source conversation's context action.
+;; Speedbar wraps visually to its window width without moving focus.  Use
+;; `zr-erc-track-switch-buffer' globally: without a prefix it switches ERC
+;; buffers; with a prefix it reads a message in the minibuffer.  RET sends
+;; normally and M-RET replies to the message selected on invocation.
 ;; Loading the library does not enable collection or open a window.
 
 ;;; Code:
@@ -23,27 +22,43 @@
 (require 'zr-erc-common)
 (require 'erc-match)
 (require 'erc-goodies)
+(require 'erc-track)
 (require 'button)
 (require 'speedbar)
 
 (defgroup zr-erc-views nil
-  "ERC message streams in an ordinary buffer or Speedbar."
+  "ERC message streams in Speedbar."
   :group 'erc)
 
 (defcustom zr-erc-views-default-view 'rules
-  "Initial view for `zr-erc-views' and `zr-erc-views-speedbar'.
+  "Initial Speedbar view for `zr-erc-views'.
 An explicit VIEW argument or a prefix argument can select another view."
   :type '(choice (const rules) (const mentions) (const notifications))
   :group 'zr-erc-views)
 
 (defcustom zr-erc-views-message-max-length 300
   "Maximum displayed body length in characters for each message.
-Both frontends apply this limit after IRC styling and display formatting.
+The limit applies after IRC styling and display formatting.
 A shortened body ends with an ellipsis, counted within the limit.  The
 metadata header is not counted.  Nil displays the whole body; zero hides
 the body.  Retained messages, selectors and original-message navigation
 always use the complete message.  Refresh a view after changing this option."
   :type '(choice (natnum :tag "Maximum characters") (const :tag "Unlimited" nil))
+  :group 'zr-erc-views)
+
+(defcustom zr-erc-views-scroll-to-selection t
+  "Whether to scroll Speedbar to the message captured for minibuffer input.
+Nil preserves its reading position, including when the target is offscreen."
+  :type 'boolean :group 'zr-erc-views)
+
+(defcustom zr-erc-views-context-when-offscreen t
+  "Where to show the captured message when its highlight is offscreen.
+Use t for the minibuffer, `overlay' for the top of the window from which
+input was started, or nil to hide the summary.  Visible messages need only
+their highlight.  This option does not move point or scroll Speedbar."
+  :type '(choice (const :tag "Minibuffer" t)
+                 (const :tag "Window overlay" overlay)
+                 (const :tag "Off" nil))
   :group 'zr-erc-views)
 
 (defcustom zr-erc-views-limit 500
@@ -100,12 +115,14 @@ rule selectors, or the source text."
 (defvar zr-erc-views--messages nil)
 (defvar zr-erc-views--timer nil)
 (defvar zr-erc-views--previous-display nil)
-(defvar-local zr-erc-views--view zr-erc-views-default-view)
 (defvar-local zr-erc-views--batches nil)
 (defvar-local zr-erc-views--speedbar-settings nil)
-(defvar-local zr-erc-views--input-marker nil)
-(defvar zr-erc-views-history-map)
-(defvar zr-erc-views-link-map)
+(defvar zr-erc-views--input-history nil)
+(defvar zr-erc-views--reply nil)
+(defvar zr-erc-reply--outgoing nil)
+(defvar zr-erc-views--input-origin nil)
+(defvar zr-erc-views--selection nil)
+(defvar-local zr-erc-views--selection-overlay nil)
 (defvar zr-erc-views-speedbar-link-map)
 
 (cl-defstruct (zr-erc-views--message (:constructor zr-erc-views--make-message))
@@ -354,8 +371,8 @@ OUTGOING means the local send hook is calling us."
           (when (<= offset (plist-get button :begin) (plist-get button :end)
                     (+ offset (length rendered)))
             (when-let* ((range (zr-erc-map-text-range
-                               rendered (- (plist-get button :begin) offset)
-                               (- (plist-get button :end) offset) body)))
+                                rendered (- (plist-get button :begin) offset)
+                                (- (plist-get button :end) offset) body)))
               (put-text-property (car range) (cdr range) 'zr-erc-views-link link body))))))
     (cons body (nreverse tags))))
 
@@ -375,7 +392,7 @@ OUTGOING means the local send hook is calling us."
     body))
 
 (defun zr-erc-views--label (message)
-  "Format MESSAGE identically for the two displays."
+  "Format MESSAGE for Speedbar."
   (let* ((context (zr-erc-views--message-context message))
          (body (zr-erc-views--message-body message))
          (envelope (and (string-prefix-p "\1ACTION " body) (string-suffix-p "\1" body)))
@@ -419,14 +436,6 @@ OUTGOING means the local send hook is calling us."
     (widen)
     (goto-char marker)))
 
-(defun zr-erc-views--button (button)
-  "Visit the original message associated with BUTTON."
-  (zr-erc-views--visit (button-get button 'zr-erc-views-message)))
-
-(define-button-type 'zr-erc-views-message
-  'face nil 'mouse-face 'highlight 'follow-link t
-  'action #'zr-erc-views--button)
-
 (defun zr-erc-views--speedbar-button (_text message _depth)
   "Visit MESSAGE from a Speedbar button."
   (zr-erc-views--visit message))
@@ -441,8 +450,8 @@ OUTGOING means the local send hook is calling us."
   "Activate the clicked Speedbar link's original callback."
   (zr-erc-button-press))
 
-(defun zr-erc-views--buttonize-links (speedbar)
-  "Make captured link annotations into buttons for the current frontend."
+(defun zr-erc-views--buttonize-links ()
+  "Make captured link annotations into Speedbar buttons."
   (let ((position (point-min)))
     (while (< position (point-max))
       (let ((end (next-single-property-change position 'zr-erc-views-link nil (point-max)))
@@ -450,22 +459,17 @@ OUTGOING means the local send hook is calling us."
         (when link
           (make-text-button position end 'action #'zr-erc-views--link-action
                             'face 'link 'follow-link t
-                            'keymap (if speedbar zr-erc-views-speedbar-link-map zr-erc-views-link-map)
+                            'keymap zr-erc-views-speedbar-link-map
                             'erc-callback (plist-get link :callback)
                             'erc-data (plist-get link :data)
                             'zr-erc-link-item (plist-get link :item)
                             'zr-erc-button-source (plist-get link :origin))
-          (when speedbar
-            (put-text-property position end 'speedbar-function #'zr-erc-views--speedbar-link)))
+          (put-text-property position end 'speedbar-function #'zr-erc-views--speedbar-link))
         (setq position end)))))
 
 (defun zr-erc-views--message-at-point ()
-  "Return the message at point in history, ignoring properties in a draft."
-  (when (or (derived-mode-p 'speedbar-mode)
-            (and (derived-mode-p 'zr-erc-views-mode)
-                 (markerp zr-erc-views--input-marker)
-                 (eq (marker-buffer zr-erc-views--input-marker) (current-buffer))
-                 (< (point) zr-erc-views--input-marker)))
+  "Return the message at point in a view."
+  (when (derived-mode-p 'speedbar-mode)
     (get-text-property (point) 'zr-erc-views-message)))
 
 (defun zr-erc-views-visit ()
@@ -481,46 +485,6 @@ OUTGOING means the local send hook is calling us."
     (format "%s %s" (or (plist-get context :server) (plist-get context :network) "ERC")
             (plist-get context :target))))
 
-(defun zr-erc-views--draft-buffer ()
-  "Return the ordinary view holding the input draft, or signal an error."
-  (let ((buffer (if (derived-mode-p 'zr-erc-views-mode) (current-buffer)
-                  (get-buffer "*ERC Views*"))))
-    (unless (and (buffer-live-p buffer)
-                 (with-current-buffer buffer
-                   (and (derived-mode-p 'zr-erc-views-mode)
-                        (markerp zr-erc-views--input-marker)
-                        (eq (marker-buffer zr-erc-views--input-marker) buffer))))
-      (user-error "Use i to open the ERC view input draft first"))
-    buffer))
-
-(defun zr-erc-views--draft ()
-  "Return the ordinary view's complete input draft."
-  (with-current-buffer (zr-erc-views--draft-buffer)
-    (buffer-substring-no-properties zr-erc-views--input-marker (point-max))))
-
-(defun zr-erc-views-input ()
-  "Move to the input draft, opening the ordinary view from Speedbar."
-  (interactive)
-  (unless (derived-mode-p 'zr-erc-views-mode)
-    (zr-erc-views (or (zr-erc-views--speedbar-view) zr-erc-views-default-view)))
-  (goto-char (point-max)))
-
-(defun zr-erc-views--source (message)
-  "Return MESSAGE's live unchanged source conversation for sending."
-  (let ((source (marker-buffer (zr-erc-views--message-marker message))))
-    (unless (and (buffer-live-p source)
-                 (with-current-buffer source
-                   (and (derived-mode-p 'erc-mode)
-                        (erc-server-process-alive)
-                        (eq erc-server-process (zr-erc-views--message-process message))
-                        (erc-default-target)
-                        (equal (erc-default-target)
-                               (plist-get (zr-erc-views--message-context message) :target))
-                        (markerp erc-input-marker)
-                        (eq (marker-buffer erc-input-marker) source))))
-      (user-error "The original ERC connection or conversation is no longer available"))
-    source))
-
 (defun zr-erc-views--set-source-input (text)
   "Replace this ERC conversation's prompt input with TEXT."
   (let ((inhibit-read-only t))
@@ -528,151 +492,264 @@ OUTGOING means the local send hook is calling us."
     (goto-char erc-input-marker)
     (insert text)))
 
-(declare-function zr-erc-reply "zr-erc-reply" ())
+(declare-function zr-erc-reply--cap-p "zr-erc-reply" (name))
 
-(defun zr-erc-views--deliver (message source draft-buffer text reply)
-  "Send TEXT from DRAFT-BUFFER through MESSAGE's SOURCE.
-REPLY selects the source's reply command.  Restore its own draft on every
-exit, and clear the view draft only after ERC completes a send."
-  (let (completed)
-    (unwind-protect
-        (with-current-buffer source
-          (save-excursion
-            (save-restriction
-              (widen)
-              (let ((saved (buffer-substring erc-input-marker (point-max)))
-                    (mark-active nil)
-                    (erc-accidental-paste-threshold-seconds nil)
-                    (erc-send-completed-hook
-                     (cons (lambda (_)
-                             (when (and erc--current-line-input-split
-                                        (erc--input-split-sendp erc--current-line-input-split))
-                               (setq completed t)))
-                           erc-send-completed-hook)))
-                (unwind-protect
-                    (progn
-                      (zr-erc-views--set-source-input text)
-                      (if reply
-                          (progn
-                            (unless (bound-and-true-p erc-zr-reply-mode)
-                              (user-error "Enable erc-zr-reply-mode to reply from views"))
-                            (goto-char (zr-erc-views--message-marker message))
-                            (unless (eq (get-text-property (point) 'zr-erc-views-id)
-                                        (zr-erc-views--message-id message))
-                              (user-error "The original ERC message is no longer available"))
-                            (zr-erc-reply))
-                        (erc-send-current-line)))
-                  (when (and (buffer-live-p source)
-                             (eq (marker-buffer erc-input-marker) source))
-                    (zr-erc-views--set-source-input saved)))))))
-      (when (and completed (buffer-live-p draft-buffer))
-        (with-current-buffer draft-buffer
-          (when (equal text (zr-erc-views--draft))
-            (delete-region zr-erc-views--input-marker (point-max))))))
-    completed))
+(defun zr-erc-views--source (origin)
+  "Return ORIGIN's unchanged live ERC conversation."
+  (let ((source (plist-get origin :buffer)))
+    (unless (and (buffer-live-p source)
+                 (with-current-buffer source
+                   (and (derived-mode-p 'erc-mode) (erc-server-process-alive)
+                        (eq erc-server-process (plist-get origin :process))
+                        (equal (erc-default-target) (plist-get origin :target))
+                        (markerp erc-input-marker)
+                        (eq (marker-buffer erc-input-marker) source))))
+      (user-error "The original ERC connection or conversation is no longer available"))
+    source))
 
-(defun zr-erc-views--send (&optional reply)
-  "Send the draft to the current message, or confirm the latest target.
-REPLY requires a message at point.  Capture the target before confirmation
-and validate it afterward, without following intervening message arrivals."
-  (let* ((explicit (zr-erc-views--message-at-point))
-         (view (if (derived-mode-p 'speedbar-mode) (zr-erc-views--speedbar-view)
-                 zr-erc-views--view))
-         (message (or explicit (car (last (zr-erc-views--selected view)))))
-         (draft-buffer (zr-erc-views--draft-buffer))
-         (text (zr-erc-views--draft)))
-    (when (string-blank-p text) (user-error "The ERC view draft is empty"))
-    (when (and reply (not explicit)) (user-error "No ERC message at point"))
-    (unless message (user-error "No visible ERC message supplies a destination"))
-    (let ((source (zr-erc-views--source message)))
-      (when (or explicit (y-or-n-p (format "Send draft to %s? "
-                                          (zr-erc-views--destination message))))
-        (unless (eq source (zr-erc-views--source message))
-          (user-error "The original ERC conversation changed"))
-        (unless (and (buffer-live-p draft-buffer)
-                     (with-current-buffer draft-buffer (equal text (zr-erc-views--draft))))
-          (user-error "The ERC view draft changed while confirming"))
-        (zr-erc-views--deliver message source draft-buffer text reply)))))
+(defun zr-erc-views--check-reply (id)
+  "Check that this conversation supports replying to message ID."
+  (unless id (user-error "The selected message has no server message ID"))
+  (unless (bound-and-true-p erc-zr-reply-mode)
+    (user-error "Enable erc-zr-reply-mode to reply"))
+  (unless (zr-erc-reply--cap-p "message-tags")
+    (user-error "This server has not acknowledged message-tags")))
+
+(defun zr-erc-views--deliver (text &optional reply-id)
+  "Send minibuffer TEXT, preserving the ERC draft and its editing point.
+REPLY-ID is the original message ID when sending a reply."
+  (when reply-id (zr-erc-views--check-reply reply-id))
+  (save-restriction
+    (widen)
+    (let* ((source (current-buffer))
+           (position (point-marker))
+           (offset (and (>= (point) erc-input-marker) (- (point) erc-input-marker)))
+           (saved (buffer-substring erc-input-marker (point-max)))
+           (mark-active nil)
+           (erc-accidental-paste-threshold-seconds nil)
+           (erc-command-regexp (if reply-id "\\`\\b\\B" erc-command-regexp))
+           (zr-erc-reply--outgoing (and reply-id (cons (erc-default-target) reply-id)))
+           completed
+           (erc-send-completed-hook
+            (cons (lambda (_)
+                    (when (and erc--current-line-input-split
+                               (erc--input-split-sendp erc--current-line-input-split))
+                      (setq completed t)))
+                  erc-send-completed-hook)))
+      (unwind-protect
+          (progn
+            (zr-erc-views--set-source-input text)
+            (erc-send-current-line))
+        (when (buffer-live-p source)
+          (with-current-buffer source
+            (when (and (markerp erc-input-marker)
+                       (eq (marker-buffer erc-input-marker) source))
+              (zr-erc-views--set-source-input saved)
+              (goto-char (if offset (min (+ erc-input-marker offset) (point-max))
+                           position)))))
+        (set-marker position nil))
+      (unless completed (user-error "ERC did not send the message"))
+      completed)))
+
+(defun zr-erc-views--finish-input (&optional reply)
+  "Finish minibuffer input, checking the destination and optional REPLY.
+Keep editing and report the error if the captured target cannot be used."
+  (interactive)
+  (condition-case err
+      (progn
+        (when (string-blank-p (minibuffer-contents-no-properties))
+          (user-error "The ERC message is empty"))
+        (with-current-buffer (zr-erc-views--source zr-erc-views--input-origin)
+          (when reply
+            (zr-erc-views--check-reply (plist-get zr-erc-views--input-origin :reply-id))))
+        (setq zr-erc-views--reply reply)
+        (exit-minibuffer))
+    (user-error (minibuffer-message "%s" (error-message-string err)))))
+
+(defun zr-erc-views--reply-and-exit ()
+  "Finish minibuffer input as a reply to the captured message."
+  (interactive)
+  (zr-erc-views--finish-input t))
+
+(defvar zr-erc-views-minibuffer-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map minibuffer-local-map)
+    (keymap-set map "RET" #'zr-erc-views--finish-input)
+    (keymap-set map "C-j" #'zr-erc-views--finish-input)
+    (keymap-set map "M-RET" #'zr-erc-views--reply-and-exit)
+    map))
+
+(defun zr-erc-views--current-messages ()
+  "Select messages using the Speedbar view's buffer-local settings."
+  (if-let* ((view (and (buffer-live-p speedbar-buffer) (zr-erc-views--speedbar-view))))
+      (with-current-buffer speedbar-buffer (zr-erc-views--selected view))
+    (zr-erc-views--selected zr-erc-views-default-view)))
+
+(defun zr-erc-views--selection-visible-p ()
+  "Return non-nil if any part of the selected message is onscreen."
+  (when (buffer-live-p speedbar-buffer)
+    (with-current-buffer speedbar-buffer
+      (when-let* ((overlay zr-erc-views--selection-overlay)
+                  (start (overlay-start overlay))
+                  (end (overlay-end overlay)))
+        (cl-some
+         (lambda (window)
+           (and (eq (frame-visible-p (window-frame window)) t)
+                (or (pos-visible-in-window-p start window t)
+                    (pos-visible-in-window-p (1- end) window t)
+                    (<= start (window-start window) (1- end)))))
+         (get-buffer-window-list (current-buffer) nil t))))))
+
+(defun zr-erc-views--clear-context (origin &optional finished)
+  "Remove ORIGIN's summary overlay and, when FINISHED, its input hook."
+  (when-let* ((overlay (plist-get origin :context-overlay)))
+    (delete-overlay overlay)
+    (setf (plist-get origin :context-overlay) nil))
+  (when-let* ((finished)
+              (buffer (plist-get origin :minibuffer))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (remove-hook 'post-command-hook #'zr-erc-views--show-context t))))
+
+(defun zr-erc-views--show-context ()
+  "Show the captured message only while its highlight is offscreen."
+  (when zr-erc-views--input-origin
+    (zr-erc-views--clear-context zr-erc-views--input-origin)
+    (when (and zr-erc-views--selection zr-erc-views-context-when-offscreen
+               (not (zr-erc-views--selection-visible-p)))
+      (let* ((window-overlay (eq zr-erc-views-context-when-offscreen 'overlay))
+             (minibuffer (plist-get zr-erc-views--input-origin :minibuffer))
+             (window (if window-overlay (plist-get zr-erc-views--input-origin :window)
+                       (and (buffer-live-p minibuffer) (get-buffer-window minibuffer t)))))
+        (when (window-live-p window)
+          (with-current-buffer (window-buffer window)
+            (let* ((start (if window-overlay
+                              (min (point-max) (max (point-min) (window-start window)))
+                            (minibuffer-prompt-end)))
+                   (end (if window-overlay (save-excursion (goto-char start) (pos-eol)) start))
+                   (before (or (not window-overlay) (= start end)
+                               (<= start (window-point window) end)))
+                   (text (propertize
+                          (truncate-string-to-width
+                           (replace-regexp-in-string
+                            "[[:cntrl:]]+" " "
+                            (concat "↪ "
+                                    (plist-get (zr-erc-views--message-context zr-erc-views--selection)
+                                               :sender)
+                                    ": " (zr-erc-views--body
+                                          (zr-erc-views--message-body zr-erc-views--selection))))
+                           (max 0 (1- (window-body-width window))) nil nil "…")
+                          'face (if window-overlay 'tooltip 'shadow)))
+                   (overlay (make-overlay start (if before start end))))
+              (overlay-put overlay (if before 'before-string 'display)
+                           (if window-overlay
+                               (if before (concat text "\n") text)
+                             (concat "[" text "] ")))
+              (overlay-put overlay 'window window)
+              (overlay-put overlay 'priority 1000)
+              (overlay-put overlay 'line-prefix "")
+              (overlay-put overlay 'wrap-prefix "")
+              (setf (plist-get zr-erc-views--input-origin :context-overlay) overlay))))))))
+
+(defun zr-erc-views--setup-input-context ()
+  "Update offscreen context as the minibuffer input is edited."
+  (setf (plist-get zr-erc-views--input-origin :minibuffer) (current-buffer))
+  (add-hook 'post-command-hook #'zr-erc-views--show-context nil t)
+  (zr-erc-views--show-context))
 
 ;;;###autoload
-(defun zr-erc-views-send ()
-  "Send the view draft using the conversation of the message at point.
-From input or other positions, confirm the latest visible message's
-server/channel first.  Cancelled or failed sends retain the draft."
-  (interactive)
-  (unless (or (derived-mode-p 'zr-erc-views-mode)
-              (and (derived-mode-p 'speedbar-mode) (zr-erc-views--speedbar-view)))
-    (user-error "This command requires an ERC message view"))
-  (zr-erc-views--send))
-
-(defun zr-erc-views--context-action ()
-  "Reply to a view message through its source ERC conversation."
-  (when (and (or (derived-mode-p 'zr-erc-views-mode)
-                 (and (derived-mode-p 'speedbar-mode) (zr-erc-views--speedbar-view)))
-             (zr-erc-views--message-at-point))
-    (zr-erc-views--send t)
-    t))
+(defun zr-erc-track-switch-buffer (arg)
+  "Switch active ERC buffers, or compose a message with prefix ARG.
+Without a prefix, call `erc-track-switch-buffer'.  C-u selects the latest
+message in the Speedbar view; a positive numeric prefix selects the Nth
+latest message.  Without an ERC Speedbar view, use `zr-erc-views-default-view'.
+Read the message in the minibuffer: RET sends normally, M-RET replies.
+Highlight the captured message while editing, without selecting Speedbar.
+`zr-erc-views-scroll-to-selection' controls scrolling to the highlight;
+`zr-erc-views-context-when-offscreen' controls its offscreen summary.
+The destination and reply message are captured before editing; sending
+requires no confirmation."
+  (interactive "P")
+  (if (null arg)
+      (erc-track-switch-buffer 1)
+    (zr-erc-views--speedbar-sync)
+    (let* ((index (if (consp arg) 1 (prefix-numeric-value arg)))
+           (message (and (> index 0)
+                         (nth (1- index) (reverse (zr-erc-views--current-messages))))))
+      (unless message (user-error "No message at position %s in the ERC view" index))
+      (let* ((context (zr-erc-views--message-context message))
+             (origin (list :buffer (marker-buffer (zr-erc-views--message-marker message))
+                           :process (zr-erc-views--message-process message)
+                           :target (plist-get context :target)
+                           :reply-id (cdr (assoc "msgid" (plist-get context :tags)))
+                           :window (selected-window) :minibuffer nil :context-overlay nil)))
+        (unwind-protect
+            (let ((zr-erc-views--input-origin origin)
+                  (zr-erc-views--selection message)
+                  (zr-erc-views--reply nil))
+              (zr-erc-views--source origin)
+              (zr-erc-views--highlight-selection)
+              (let ((text (minibuffer-with-setup-hook #'zr-erc-views--setup-input-context
+                            (read-from-minibuffer
+                             (format "Message to %s: " (zr-erc-views--destination message))
+                             nil zr-erc-views-minibuffer-map nil 'zr-erc-views--input-history))))
+                (when (string-blank-p text) (user-error "The ERC message is empty"))
+                (with-current-buffer (zr-erc-views--source origin)
+                  (when zr-erc-views--reply
+                    (zr-erc-views--check-reply (plist-get origin :reply-id)))
+                  (zr-erc-views--deliver text (and zr-erc-views--reply
+                                                   (plist-get origin :reply-id))))))
+          (zr-erc-views--clear-context origin t)
+          (zr-erc-views--highlight-selection))))))
 
 (defun zr-erc-views--speedbar-view ()
   "Return the selected ERC Speedbar view, or nil."
   (car (rassoc speedbar-initial-expansion-list-name zr-erc-views--displays)))
 
-(defun zr-erc-views--insert (view speedbar messages)
-  "Insert MESSAGES for VIEW, using Speedbar buttons when SPEEDBAR is non-nil."
-  (insert (format "%s%s\n\nn/p next/previous line\nm mentions  N notifications  r rules  i input\n\n"
+(defun zr-erc-views--insert (view messages)
+  "Insert MESSAGES for the Speedbar VIEW."
+  (insert (format "%s%s\n\nn/p next/previous line\nm mentions  N notifications  r rules\n\n"
                   (cdr (assq view zr-erc-views--displays))
                   (if erc-zr-views-mode "" " (collection disabled)")))
   (unless messages (insert "No messages.\n"))
   (dolist (message messages)
     (let ((start (point)) (label (zr-erc-views--label message)))
-      (if speedbar
-          (speedbar-insert-button label t 'highlight
-                                  #'zr-erc-views--speedbar-button message)
-        (insert-text-button label 'type 'zr-erc-views-message
-                            'zr-erc-views-message message)
-        (insert "\n"))
+      (speedbar-insert-button label t 'highlight
+                              #'zr-erc-views--speedbar-button message)
       (put-text-property start (point) 'zr-erc-views-message message))))
 
 (defun zr-erc-views--anchor (position)
   "Save POSITION relative to its message, or as an absolute fallback."
-  (if (and (markerp zr-erc-views--input-marker)
-           (eq (marker-buffer zr-erc-views--input-marker) (current-buffer))
-           (>= position zr-erc-views--input-marker))
-      (list position nil (- position zr-erc-views--input-marker) 'input)
-    (let ((message (get-text-property position 'zr-erc-views-message)))
-      (list position message
-            (when message
-              (- position (or (previous-single-property-change
-                               (1+ position) 'zr-erc-views-message nil (point-min))
-                              (point-min))))
-            (= position (point-max))))))
+  (let ((message (get-text-property position 'zr-erc-views-message)))
+    (list position message
+          (when message
+            (- position (or (previous-single-property-change
+                             (1+ position) 'zr-erc-views-message nil (point-min))
+                            (point-min))))
+          (= position (point-max)))))
 
 (defun zr-erc-views--restore (anchor)
   "Resolve ANCHOR after refreshing the current buffer."
   (pcase-let ((`(,position ,message ,offset ,at-end) anchor))
     (cond
-     ((eq at-end 'input) (min (+ zr-erc-views--input-marker offset) (point-max)))
      (at-end (point-max))
      (t
       (if-let* ((start (and message (text-property-any (point-min) (point-max)
-                                                      'zr-erc-views-message message))))
+                                                       'zr-erc-views-message message))))
           (min (+ start offset)
                (1- (next-single-property-change start 'zr-erc-views-message
-                                               nil (point-max))))
+                                                nil (point-max))))
         (min position (point-max)))))))
 
-(defun zr-erc-views--replace-contents (contents speedbar messages)
+(defun zr-erc-views--replace-contents (contents messages)
   "Update text and properties from CONTENTS without invalidating markers.
-MESSAGES are the selected records.  In SPEEDBAR, append new messages
-with markers following the insertion."
+MESSAGES are the selected records.  Append new messages with markers
+following the insertion."
   (let ((selected (make-hash-table :test #'eq)) last-message append-from)
     (dolist (message messages) (puthash message t selected))
     ;; Remove expired records by identity before comparing text.  Otherwise
     ;; identical previews can align to a different message after pruning.
-    (let ((position (if speedbar (point-max)
-                      (or (and (markerp zr-erc-views--input-marker)
-                               (marker-position zr-erc-views--input-marker))
-                          (point-max)))))
+    (let ((position (point-max)))
       (while (> position (point-min))
         (let ((message (get-text-property (1- position) 'zr-erc-views-message))
               (start (previous-single-property-change
@@ -682,24 +759,22 @@ with markers following the insertion."
                 (unless last-message (setq last-message message))
               (delete-region start position)))
           (setq position start))))
-    (when speedbar
-      (with-current-buffer contents
-        (setq append-from
-              (if-let* ((start (and last-message
-                                   (text-property-any (point-min) (point-max)
-                                                      'zr-erc-views-message last-message))))
-                  (next-single-property-change start 'zr-erc-views-message nil (point-max))
-                (or (text-property-not-all (point-min) (point-max) 'zr-erc-views-message nil)
-                    (point-max))))))
+    (with-current-buffer contents
+      (setq append-from
+            (if-let* ((start (and last-message
+                                  (text-property-any (point-min) (point-max)
+                                                     'zr-erc-views-message last-message))))
+                (next-single-property-change start 'zr-erc-views-message nil (point-max))
+              (or (text-property-not-all (point-min) (point-max) 'zr-erc-views-message nil)
+                  (point-max)))))
     ;; Erasing also invalidates markers held by an outer save-excursion.
     (replace-region-contents
      (point-min) (point-max)
      (with-current-buffer contents
-       (vector contents (point-min) (or append-from (point-max)))))
-    (when append-from
-      (goto-char (point-max))
-      (insert-before-markers
-       (with-current-buffer contents (buffer-substring append-from (point-max)))))
+       (vector contents (point-min) append-from)))
+    (goto-char (point-max))
+    (insert-before-markers
+     (with-current-buffer contents (buffer-substring append-from (point-max))))
     ;; Matching text keeps its old properties; refresh callbacks and faces too.
     (let ((position (point-min)))
       (while (< position (point-max))
@@ -707,98 +782,65 @@ with markers following the insertion."
           (set-text-properties position end (text-properties-at position contents))
           (setq position end))))))
 
-(defun zr-erc-views--render (view &optional speedbar)
+(defun zr-erc-views--highlight-selection ()
+  "Highlight the captured message in Speedbar without changing focus."
+  (when (buffer-live-p speedbar-buffer)
+    (with-current-buffer speedbar-buffer
+      (if-let* ((start (and zr-erc-views--selection (zr-erc-views--speedbar-view)
+                            (text-property-any (point-min) (point-max)
+                                               'zr-erc-views-message zr-erc-views--selection)))
+                (end (next-single-property-change start 'zr-erc-views-message nil (point-max))))
+          (progn
+            (unless zr-erc-views--selection-overlay
+              (setq zr-erc-views--selection-overlay (make-overlay start end))
+              (overlay-put zr-erc-views--selection-overlay 'face 'highlight)
+              (overlay-put zr-erc-views--selection-overlay 'priority 100))
+            (move-overlay zr-erc-views--selection-overlay start end)
+            (when zr-erc-views-scroll-to-selection
+              (dolist (window (get-buffer-window-list (current-buffer) nil t))
+                (unless (pos-visible-in-window-p start window)
+                  (set-window-start window start)))))
+        (when zr-erc-views--selection-overlay
+          (delete-overlay zr-erc-views--selection-overlay)
+          (setq zr-erc-views--selection-overlay nil)))))
+  (zr-erc-views--show-context))
+
+(defun zr-erc-views--render (view)
   "Replace the current buffer with VIEW, preserving the reader's position.
-SPEEDBAR selects Speedbar's button protocol.  Readers at the end follow
-new messages; readers elsewhere keep their message and window position."
+Readers at the end follow new messages; readers elsewhere keep their
+message and window position."
   (let* ((inhibit-read-only t)
          (buffer (current-buffer))
          (messages (zr-erc-views--selected view))
          (max-length zr-erc-views-message-max-length)
-         (draft (and (not speedbar) (markerp zr-erc-views--input-marker)
-                     (eq (marker-buffer zr-erc-views--input-marker) (current-buffer))
-                     (buffer-substring zr-erc-views--input-marker (point-max))))
          (anchor (zr-erc-views--anchor (point)))
          (windows (mapcar (lambda (w) (list w (zr-erc-views--anchor (window-start w))
-                                           (zr-erc-views--anchor (window-point w))))
-                          (get-buffer-window-list (current-buffer) nil t)))
-         input-position)
+                                            (zr-erc-views--anchor (window-point w))))
+                          (get-buffer-window-list (current-buffer) nil t))))
     (with-temp-buffer
       (setq-local zr-erc-views-message-max-length max-length)
-      (zr-erc-views--insert view speedbar messages)
-      (unless speedbar
-        (add-text-properties (point-min) (point)
-                             `(read-only t keymap ,zr-erc-views-history-map
-                                         rear-nonsticky t front-sticky (read-only keymap)))
-        (let ((latest (car (last messages))))
-          (insert (propertize (format "ERC [%s]> "
-                                      (if latest (zr-erc-views--destination latest) "no messages"))
-                              'read-only t 'rear-nonsticky t 'front-sticky '(read-only))))
-        (setq input-position (point))
-        (insert (or draft "")))
-      (save-restriction
-        (unless speedbar (narrow-to-region (point-min) input-position))
-        (zr-erc-views--buttonize-links speedbar))
+      (zr-erc-views--insert view messages)
+      (zr-erc-views--buttonize-links)
       (let ((contents (current-buffer)))
         (with-current-buffer buffer
-          (zr-erc-views--replace-contents contents speedbar messages)
-          (unless speedbar
-            (when (markerp zr-erc-views--input-marker)
-              (set-marker zr-erc-views--input-marker nil))
-            (setq zr-erc-views--input-marker (copy-marker input-position))))))
+          (zr-erc-views--replace-contents contents messages))))
     (goto-char (zr-erc-views--restore anchor))
     (dolist (entry windows)
       (pcase-let ((`(,window ,start ,position) entry))
         (set-window-point window (zr-erc-views--restore position))
         (unless (nth 3 position)
-          (set-window-start window (zr-erc-views--restore start) t))))))
-
-(defvar zr-erc-views-history-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map (make-composed-keymap button-map special-mode-map))
-    (keymap-set map "n" #'next-line)
-    (keymap-set map "p" #'previous-line)
-    (keymap-set map "m" #'zr-erc-views-mentions)
-    (keymap-set map "N" #'zr-erc-views-notifications)
-    (keymap-set map "r" #'zr-erc-views-rules)
-    (keymap-set map "i" #'zr-erc-views-input)
-    (keymap-set map "g" #'zr-erc-views-refresh)
-    (keymap-set map "RET" #'zr-erc-views-visit)
-    (keymap-set map "M-RET" #'zr-erc-context-action)
-    (keymap-set map "C-c C-c" #'zr-erc-views-send)
-    map))
-
-(defvar zr-erc-views-mode-map
-  (let ((map (make-sparse-keymap)))
-    (keymap-set map "RET" #'zr-erc-views-send)
-    (keymap-set map "C-j" #'newline)
-    (keymap-set map "C-c C-c" #'zr-erc-views-send)
-    (keymap-set map "C-c C-i" #'zr-erc-views-input)
-    (keymap-set map "M-RET" #'zr-erc-context-action)
-    (keymap-set map "C-c m" #'zr-erc-views-mentions)
-    (keymap-set map "C-c N" #'zr-erc-views-notifications)
-    (keymap-set map "C-c r" #'zr-erc-views-rules)
-    (keymap-set map "C-c g" #'zr-erc-views-refresh)
-    (keymap-set map "C-c C-q" #'quit-window)
-    map))
-
-(define-derived-mode zr-erc-views-mode fundamental-mode "ERC Views"
-  "Display protected message history and an editable ERC input draft.
-RET in input or C-c C-c sends; M-RET on a message replies."
-  (setq-local truncate-lines nil truncate-partial-width-windows nil word-wrap t))
+          (set-window-start window (zr-erc-views--restore start) t))))
+    (zr-erc-views--highlight-selection)))
 
 (defvar zr-erc-views-speedbar-key-map
   (let ((map (speedbar-make-specialized-keymap)))
     (keymap-set map "n" #'speedbar-next)
     (keymap-set map "p" #'speedbar-prev)
-    (set-keymap-parent map (make-composed-keymap zr-erc-views-history-map
-                                               (keymap-parent map)))
-    map))
-
-(defvar zr-erc-views-link-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map (make-composed-keymap button-map zr-erc-views-history-map))
-    (keymap-set map "RET" #'zr-erc-button-press)
+    (keymap-set map "m" #'zr-erc-views-mentions)
+    (keymap-set map "N" #'zr-erc-views-notifications)
+    (keymap-set map "r" #'zr-erc-views-rules)
+    (keymap-set map "g" #'zr-erc-views-refresh)
+    (keymap-set map "RET" #'zr-erc-views-visit)
     map))
 
 (defvar zr-erc-views-speedbar-link-map
@@ -811,16 +853,14 @@ RET in input or C-c C-c sends; M-RET on a message replies."
   '(["Mentions" zr-erc-views-mentions t]
     ["Notifications" zr-erc-views-notifications t]
     ["Rules" zr-erc-views-rules t]
-    ["Input draft" zr-erc-views-input t]
-    ["Send draft" zr-erc-views-send t]
-    ["Reply to message" zr-erc-context-action t]
     ["Refresh" zr-erc-views-refresh t]))
 
 (defun zr-erc-views--speedbar-buttons (_directory _depth)
   "Insert the selected ERC stream as a Speedbar expansion list."
   (when-let* ((view (zr-erc-views--speedbar-view)))
-    (zr-erc-views--insert view t (zr-erc-views--selected view))
-    (zr-erc-views--buttonize-links t)))
+    (zr-erc-views--insert view (zr-erc-views--selected view))
+    (zr-erc-views--buttonize-links)
+    (zr-erc-views--highlight-selection)))
 
 (defun zr-erc-views--speedbar-sync ()
   "Keep ERC streams visible even with native mode-specific Speedbar support."
@@ -833,78 +873,44 @@ RET in input or C-c C-c sends; M-RET on a message replies."
                     (list truncate-lines word-wrap truncate-partial-width-windows)))
             (setq-local truncate-lines nil truncate-partial-width-windows nil word-wrap t)
             (use-local-map zr-erc-views-speedbar-key-map)
-            (zr-erc-views--render view t))
+            (zr-erc-views--render view))
         (when zr-erc-views--speedbar-settings
           (setq-local truncate-lines (car zr-erc-views--speedbar-settings)
                       word-wrap (cadr zr-erc-views--speedbar-settings)
                       truncate-partial-width-windows (nth 2 zr-erc-views--speedbar-settings))
-          (setq zr-erc-views--speedbar-settings nil))))))
+          (setq zr-erc-views--speedbar-settings nil))
+        (zr-erc-views--highlight-selection)))))
 
 ;;;###autoload
 (defun zr-erc-views-refresh ()
-  "Refresh both displays after changing rules or view settings."
+  "Refresh the Speedbar view after changing rules or view settings."
   (interactive)
-  (when-let* ((buffer (get-buffer "*ERC Views*")))
-    (with-current-buffer buffer
-      (when (derived-mode-p 'zr-erc-views-mode)
-        (zr-erc-views--render zr-erc-views--view))))
   (zr-erc-views--speedbar-sync))
 
 (defun zr-erc-views--update ()
-  "Coalesce arrival updates for both displays."
+  "Coalesce arrival updates for Speedbar."
   (setq zr-erc-views--timer nil)
   (zr-erc-views-refresh))
 
-(defun zr-erc-views--select (view)
-  "Select VIEW in the current frontend, or open the ordinary buffer."
-  (if (derived-mode-p 'speedbar-mode)
-      (progn
-        (unless (zr-erc-views--speedbar-view)
-          (setq zr-erc-views--previous-display speedbar-initial-expansion-list-name))
-        (speedbar-change-initial-expansion-list (cdr (assq view zr-erc-views--displays)))
-        (zr-erc-views--speedbar-sync))
-    (zr-erc-views view)))
-
 (defun zr-erc-views-mentions ()
-  "Show the mentions view in the current frontend."
-  (interactive) (zr-erc-views--select 'mentions))
+  "Show the mentions view in Speedbar."
+  (interactive) (zr-erc-views 'mentions))
 
 (defun zr-erc-views-notifications ()
-  "Show the notifications view in the current frontend."
-  (interactive) (zr-erc-views--select 'notifications))
+  "Show the notifications view in Speedbar."
+  (interactive) (zr-erc-views 'notifications))
 
 (defun zr-erc-views-rules ()
-  "Show the rules view in the current frontend."
-  (interactive) (zr-erc-views--select 'rules))
+  "Show the rules view in Speedbar."
+  (interactive) (zr-erc-views 'rules))
 
 ;;;###autoload
 (defun zr-erc-views (&optional view)
-  "Show VIEW in the single ordinary buffer *ERC Views*.
-VIEW is rules, mentions or notifications, defaulting to
-`zr-erc-views-default-view'.  With a prefix argument, prompt for it.
-Enable collection if needed."
-  (interactive (list (when current-prefix-arg
-                       (intern (completing-read "ERC view: "
-                                                '("mentions" "notifications" "rules")
-                                                nil t nil nil
-                                                (symbol-name zr-erc-views-default-view))))))
-  (setq view (or view zr-erc-views-default-view))
-  (unless (assq view zr-erc-views--displays) (user-error "Unknown ERC view: %s" view))
-  (unless erc-zr-views-mode (erc-zr-views-mode 1))
-  (let ((buffer (get-buffer-create "*ERC Views*")))
-    (with-current-buffer buffer
-      (unless (derived-mode-p 'zr-erc-views-mode) (zr-erc-views-mode))
-      (setq zr-erc-views--view view)
-      (zr-erc-views--render view))
-    (pop-to-buffer buffer)
-    buffer))
-
-;;;###autoload
-(defun zr-erc-views-speedbar (&optional view)
   "Show VIEW's message stream in Speedbar, enabling collection if needed.
 VIEW defaults to `zr-erc-views-default-view'.  With a prefix argument,
 prompt for it.
-Use Speedbar's own window/frame preference and preserve other displays."
+Use Speedbar's own window/frame preference and preserve other displays
+without moving focus to Speedbar."
   (interactive (list (when current-prefix-arg
                        (intern (completing-read "ERC view: "
                                                 '("mentions" "notifications" "rules")
@@ -915,14 +921,15 @@ Use Speedbar's own window/frame preference and preserve other displays."
   (unless erc-zr-views-mode (erc-zr-views-mode 1))
   (unless (zr-erc-views--speedbar-view)
     (setq zr-erc-views--previous-display speedbar-initial-expansion-list-name))
-  (speedbar 1)
-  (speedbar-change-initial-expansion-list (cdr (assq view zr-erc-views--displays)))
-  (zr-erc-views--speedbar-sync)
-  (speedbar-get-focus))
+  (save-selected-window
+    (speedbar 1)
+    (speedbar-change-initial-expansion-list (cdr (assq view zr-erc-views--displays)))
+    (zr-erc-views--speedbar-sync))
+  speedbar-buffer)
 
 ;;;###autoload (autoload 'erc-zr-views-mode "zr-erc-views" nil t)
 (define-erc-module zr-views nil
-  "Collect ERC messages for three ordinary-buffer and Speedbar views.
+  "Collect ERC messages for three Speedbar views.
 Disabling removes hooks and releases the shared history and markers."
   ((unless (erc-get-hook "BATCH")
      (puthash "BATCH" 'erc-server-BATCH-functions erc-server-responses))
@@ -932,7 +939,8 @@ Disabling removes hooks and releases the shared history and markers."
    (add-hook 'erc-insert-post-hook #'zr-erc-views--remember 100)
    (add-hook 'erc-send-post-hook #'zr-erc-views--sent 90)
    (add-hook 'zr-erc-display-refresh-hook #'zr-erc-views-refresh)
-   (add-hook 'zr-erc-context-action-functions #'zr-erc-views--context-action 90)
+   (keymap-set erc-track-minor-mode-map "<remap> <erc-track-switch-buffer>"
+               #'zr-erc-track-switch-buffer)
    (dolist (display zr-erc-views--displays)
      (speedbar-add-expansion-list
       (list (cdr display) 'zr-erc-views-speedbar-menu-items
@@ -945,7 +953,7 @@ Disabling removes hooks and releases the shared history and markers."
    (remove-hook 'erc-insert-post-hook #'zr-erc-views--remember)
    (remove-hook 'erc-send-post-hook #'zr-erc-views--sent)
    (remove-hook 'zr-erc-display-refresh-hook #'zr-erc-views-refresh)
-   (remove-hook 'zr-erc-context-action-functions #'zr-erc-views--context-action)
+   (keymap-unset erc-track-minor-mode-map "<remap> <erc-track-switch-buffer>")
    (when zr-erc-views--timer (cancel-timer zr-erc-views--timer))
    (setq zr-erc-views--timer nil)
    (mapc #'zr-erc-views--forget zr-erc-views--messages)

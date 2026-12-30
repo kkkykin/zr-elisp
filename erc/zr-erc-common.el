@@ -86,8 +86,7 @@ Each function is called without arguments in the current buffer and
 must return nil outside the modes and locations it handles.
 Return non-nil after handling the location to skip subsequent functions.
 `current-prefix-arg' remains available.  Enabled modules register their
-own handlers: multiline handles input drafts, reply handles message history,
-and views route replies from their aggregate message history.
+own handlers: multiline handles input drafts and reply handles message history.
 Handlers added at the default depth run before the module handlers.
 This option supports buffer-local values."
   :type 'hook :group 'erc)

@@ -44,11 +44,14 @@
          (zr-erc-views-rules nil)
          (zr-erc-views-limit 500)
          (speedbar-initial-expansion-mode-alist
-          (copy-tree speedbar-initial-expansion-mode-alist)))
+          (copy-tree speedbar-initial-expansion-mode-alist))
+         (speedbar-prefer-window t)
+         (speedbar-verbosity-level 0))
      (unwind-protect
          (progn (erc-zr-views-mode 1) ,@body)
        (erc-zr-views-mode -1)
-       (when-let* ((buffer (get-buffer "*ERC Views*"))) (kill-buffer buffer)))))
+       (speedbar-window-mode -1)
+       (when (buffer-live-p speedbar-buffer) (kill-buffer speedbar-buffer)))))
 
 (defmacro zr-erc-views-test--with-conversation (target &rest body)
   "Exercise the real offline ERC insertion pipeline for TARGET in BODY."
@@ -61,7 +64,9 @@
        (setq erc-server-current-nick "me"
              erc-session-server "irc.example"
              erc--target (erc--target-from-string ,target)
-             erc-default-recipients (list ,target))
+             erc-default-recipients (list ,target)
+             erc-channel-users (make-hash-table :test #'equal)
+             erc-channel-topic "")
        (erc--initialize-markers nil nil)
        ,@body)))
 
@@ -89,6 +94,51 @@
       (sleep-for 0.02)))
   (should-not zr-erc-views--timer))
 
+(defun zr-erc-views-test--open (&optional view)
+  "Select Speedbar explicitly for tests of browsing commands."
+  (let ((buffer (zr-erc-views view)))
+    (speedbar-get-focus)
+    buffer))
+
+(defmacro zr-erc-views-test--with-context (&rest body)
+  "Run BODY with separate editing, input and Speedbar buffers."
+  (declare (indent 0) (debug t))
+  `(save-window-excursion
+     (with-temp-buffer
+       (delete-other-windows)
+       (switch-to-buffer (current-buffer))
+       (insert "first line\nworking line\n")
+       (goto-char (point-max))
+       (let* ((editor (current-buffer))
+              (window (selected-window))
+              (other (split-window-right))
+              (input (generate-new-buffer " *views-input*"))
+              (view (generate-new-buffer " *views-context*"))
+              (message (zr-erc-views--make-message
+                        :context '(:sender "alice" :target "#one" :server "irc.example")
+                        :body "original message" :marker (make-marker) :time (current-time)
+                        :notification t))
+              (speedbar-buffer view)
+              (speedbar-initial-expansion-list-name "ERC Notifications")
+              (zr-erc-views--messages (list message))
+              (zr-erc-views--selection message)
+              (zr-erc-views-scroll-to-selection nil)
+              (zr-erc-views-context-when-offscreen t)
+              (zr-erc-views--input-origin
+               (list :window window :minibuffer input :context-overlay nil)))
+         (unwind-protect
+             (progn
+               (ignore editor)
+               (with-current-buffer input (insert "draft text"))
+               (set-window-buffer other input)
+               (with-current-buffer view
+                 (speedbar-mode)
+                 (zr-erc-views--render 'notifications))
+               ,@body)
+           (zr-erc-views--clear-context zr-erc-views--input-origin t)
+           (kill-buffer input)
+           (kill-buffer view))))))
+
 (ert-deftest zr-erc-views-load-is-inert-and-independent ()
   (let ((form
          '(progn
@@ -114,12 +164,12 @@
     (zr-erc-views-test--with-conversation "#one"
       (let* ((first (zr-erc-views-test--insert "alice" "me: hello"))
              (second (zr-erc-views-test--insert "张三-123/onebot" "普通消息"
-                                                 "draft/relaymsg=bridge;+kind=urgent"))
+                                                "draft/relaymsg=bridge;+kind=urgent"))
              (own (zr-erc-views-test--insert "ME" "me: own echo")))
         (setq zr-erc-views-rules
               '((:selector (:sender "^alice$" :target "^#one$"))
                 (:selector (:sender "^张三-123/onebot$"
-                            :tags (("relaymsg") ("+kind" . "^urgent$"))))))
+                                    :tags (("relaymsg") ("+kind" . "^urgent$"))))))
         (should (equal (zr-erc-views--selected 'mentions) (list first)))
         (should (equal (zr-erc-views--selected 'notifications) (list first second)))
         (should (equal (zr-erc-views--selected 'rules) (list first second)))
@@ -131,15 +181,15 @@
 (ert-deftest zr-erc-views-selectors-and-exclusions ()
   (let ((zr-erc-views-rules
          '((:selector (:target "^#a$" :sender "^alice$" :network "^Test$"
-                       :server "^irc\\.example$" :body "urgent"
-                       :rendered "ALIAS" :tags (("+kind" . "^alarm$"))))
+                               :server "^irc\\.example$" :body "urgent"
+                               :rendered "ALIAS" :tags (("+kind" . "^alarm$"))))
            (:selector (:sender "^bot$") :include t)
            (:selector (:body "ignore") :include nil :break t)
            (:selector (:body "ignore") :include t))))
     (should (zr-erc-views--rules-p '(:target "#a" :sender "alice" :network "Test"
-                                   :server "irc.example" :body "urgent"
-                                   :rendered "<ALIAS> urgent"
-                                   :tags (("+kind" . "alarm")))))
+                                             :server "irc.example" :body "urgent"
+                                             :rendered "<ALIAS> urgent"
+                                             :tags (("+kind" . "alarm")))))
     (should-not (zr-erc-views--rules-p '(:target "#a" :sender "alice" :network "Else")))
     (should-not (zr-erc-views--rules-p '(:sender "bot" :body "ignore")))
     (should (zr-erc-views--rules-p '(:sender "bot" :body "hello")))))
@@ -194,52 +244,39 @@
           (should-not (zr-erc-views--message-mention message))
           (should (zr-erc-views--message-notification message)))))))
 
-(ert-deftest zr-erc-views-ordinary-and-speedbar-share-text-and-jump ()
+(ert-deftest zr-erc-views-speedbar-keeps-styles-newlines-and-source-navigation ()
   (zr-erc-views-test--with-module
     (zr-erc-views-test--with-conversation "#one"
       (let* ((source (current-buffer))
              (message (zr-erc-views-test--insert "alice" "me: \2第一行\2\n第二行"))
-             (next (zr-erc-views-test--insert "bob" "me: 下一条"))
-             normal)
+             (next (zr-erc-views-test--insert "bob" "me: 下一条")))
         (with-temp-buffer
-          (zr-erc-views-mode)
+          (speedbar-mode)
           (zr-erc-views--render 'mentions)
-          (setq normal
-                (buffer-substring-no-properties
-                 (point-min)
-                 (next-single-property-change
-                  (text-property-any (point-min) (point-max) 'zr-erc-views-message next)
-                  'zr-erc-views-message nil (point-max))))
           (goto-char (text-property-any (point-min) (point-max)
                                         'zr-erc-views-message next))
-          (should (equal (buffer-substring-no-properties (- (point) 4) (point))
-                         "第二行\n"))
+          (should (equal (buffer-substring-no-properties (- (point) 4) (point)) "第二行\n"))
           (goto-char (text-property-any (point-min) (point-max)
                                         'zr-erc-views-message message))
           (should (eq (get-text-property (point) 'face) 'bold))
+          (should (eq (get-text-property (point) 'speedbar-token) message))
+          (should (eq (get-text-property (point) 'speedbar-function)
+                      #'zr-erc-views--speedbar-button))
           (search-forward "第一行")
           (should (memq 'erc-bold-face (get-text-property (match-beginning 0) 'face)))
           (save-window-excursion
-            (zr-erc-views-visit)
+            (cl-letf (((symbol-function 'speedbar-select-attached-frame) #'ignore))
+              (zr-erc-views-visit))
             (should (eq (current-buffer) source))
-            (should (= (point) (zr-erc-views--message-marker message)))))
-        (with-temp-buffer
-          (speedbar-mode)
-          (zr-erc-views--render 'mentions t)
-          (should (equal normal (buffer-substring-no-properties (point-min) (point-max))))
-          (goto-char (text-property-any (point-min) (point-max)
-                                        'zr-erc-views-message message))
-          (should (eq (get-text-property (point) 'speedbar-token) message))
-          (should (eq (get-text-property (point) 'speedbar-function)
-                      #'zr-erc-views--speedbar-button)))))))
+            (should (= (point) (zr-erc-views--message-marker message)))))))))
 
 (ert-deftest zr-erc-views-display-rules-preserve-original-selection ()
   (zr-erc-views-test--with-module
     (zr-erc-views-test--with-conversation "#one"
       (let ((zr-erc-display-rules
              '((:selector (:sender "^bot$" :target "^#one$"
-                           :tags (("+kind" . "^urgent$")))
-                :source rendered :regexp "^<bot>" :replace-sender "Alias")
+                                   :tags (("+kind" . "^urgent$")))
+                          :source rendered :regexp "^<bot>" :replace-sender "Alias")
                (:source body :regexp "me:" :replace-text "")
                (:source body :regexp "\\[same\\]" :replace-text "[shown]")
                (:source rendered :regexp "same" :replace-text "overlap")
@@ -257,12 +294,9 @@
           (should (equal (zr-erc-views--selected 'rules) (list message)))
           (should (equal (plist-get (zr-erc-views--message-context message) :sender) "bot"))
           (with-temp-buffer
-            (zr-erc-views-mode)
-            (zr-erc-views--render 'mentions)
-            (should (string-search "<Alias>" (buffer-string))))
-          (with-temp-buffer
             (speedbar-mode)
-            (zr-erc-views--render 'mentions t)
+            (zr-erc-views--render 'mentions)
+            (should (string-search "<Alias>" (buffer-string)))
             (should (string-search "[shown] and [shown]" (buffer-string))))
           (should (equal (buffer-string) original)))))))
 
@@ -279,7 +313,7 @@
                       (zr-erc-link-rules
                        '((:type file :headers (("X-Origin" . "one")))
                          (:selector (:sender "^bot$" :target "^#one$")
-                          :regexp "forward(\\(#[^)]+\\))" :replace "/join \\1" :type command)
+                                    :regexp "forward(\\(#[^)]+\\))" :replace "/join \\1" :type command)
                          (:regexp "project:[[:alpha:]]+" :type org)
                          (:regexp "https://example\\.test/[^[:space:]]+\\.png" :type file)))
                       (zr-erc-display-rules
@@ -304,27 +338,25 @@
                     (let ((message (zr-erc-views-test--insert
                                     "bot" "https://example.test/p.png forward(#other) project:ABC https://example.test/page")))
                       (should-not calls)
-                      (dolist (frontend '(ordinary speedbar))
-                        (with-temp-buffer
-                          (if (eq frontend 'ordinary) (zr-erc-views-mode) (speedbar-mode))
-                          (let ((count (length calls)))
-                            (zr-erc-views--render 'notifications (eq frontend 'speedbar))
-                            (should (= (length calls) count)))
-                          (dolist (label '("[image]" "[forward]" "[doc]" "[page]"))
-                            (goto-char (point-min))
-                            (search-forward label)
-                            (backward-char)
-                            (should (eq (get-text-property (point) 'zr-erc-views-message) message))
-                            (let ((current-prefix-arg '(4)))
-                              (if (eq frontend 'ordinary)
-                                  (call-interactively (key-binding (kbd "RET")))
-                                (speedbar-do-function-pointer))))))
-                      (should (= (length calls) 8))
+
+                      (with-temp-buffer
+                        (speedbar-mode)
+                        (let ((count (length calls)))
+                          (zr-erc-views--render 'notifications)
+                          (should (= (length calls) count)))
+                        (dolist (label '("[image]" "[forward]" "[doc]" "[page]"))
+                          (goto-char (point-min))
+                          (search-forward label)
+                          (backward-char)
+                          (should (eq (get-text-property (point) 'zr-erc-views-message) message))
+                          (let ((current-prefix-arg '(4)))
+                            (speedbar-do-function-pointer))))
+                      (should (= (length calls) 4))
                       (dolist (call calls) (should (eq (car call) source)))
-                      (should (= (cl-count (list source 'file "https://example.test/p.png") calls :test #'equal) 2))
-                      (should (= (cl-count (list source 'command "/join #other") calls :test #'equal) 2))
-                      (should (= (cl-count (list source 'org "project:ABC") calls :test #'equal) 2))
-                      (should (= (cl-count (list source 'url "https://example.test/page") calls :test #'equal) 2)))))))
+                      (should (= (cl-count (list source 'file "https://example.test/p.png") calls :test #'equal) 1))
+                      (should (= (cl-count (list source 'command "/join #other") calls :test #'equal) 1))
+                      (should (= (cl-count (list source 'org "project:ABC") calls :test #'equal) 1))
+                      (should (= (cl-count (list source 'url "https://example.test/page") calls :test #'equal) 1)))))))
           (erc-zr-link-mode -1))))))
 
 (ert-deftest zr-erc-views-action-links-keep-original-url ()
@@ -338,7 +370,7 @@
           (erc--send-action-display "shares https://example.test/page"))
         (let ((message (car zr-erc-views--messages)))
           (with-temp-buffer
-            (zr-erc-views-mode)
+            (speedbar-mode)
             (zr-erc-views--render 'rules)
             (should (string-search "* shares https://example.test/page" (buffer-string)))
             (goto-char (point-min)) (search-forward "example.test/page") (backward-char)
@@ -367,24 +399,24 @@
                            (lambda (item &rest _)
                              (push (list (current-buffer) (plist-get item :target)
                                          (plist-get zr-erc-link-http-options :timeout)) calls))))
-                  (dolist (frontend '(ordinary speedbar))
-                    (with-temp-buffer
-                      (if (eq frontend 'ordinary) (zr-erc-views-mode) (speedbar-mode))
-                      (zr-erc-views--render 'notifications (eq frontend 'speedbar))
-                      (goto-char (point-min)) (search-forward "tail")
-                      (zr-erc-link-open)
-                      (should (equal (car calls) (list source "https://example.test/b.png" 17)))
-                      (setq calls nil)
-                      (zr-erc-link-open (point-min) (point-max))
-                      (should (= (length calls) 2))
-                      (dolist (call calls) (should (eq (car call) source)))
-                      (setq calls nil)
-                      (with-current-buffer source (setq-local zr-erc-link-open-callbacks nil))
-                      (should-error (zr-erc-link-open) :type 'user-error)
-                      (with-current-buffer source
-                        (kill-local-variable 'zr-erc-link-open-callbacks))
-                      (setq-local zr-erc-link-open-callbacks nil)
-                      (should-error (zr-erc-link-open) :type 'user-error)))))
+
+                  (with-temp-buffer
+                    (speedbar-mode)
+                    (zr-erc-views--render 'notifications)
+                    (goto-char (point-min)) (search-forward "tail")
+                    (zr-erc-link-open)
+                    (should (equal (car calls) (list source "https://example.test/b.png" 17)))
+                    (setq calls nil)
+                    (zr-erc-link-open (point-min) (point-max))
+                    (should (= (length calls) 2))
+                    (dolist (call calls) (should (eq (car call) source)))
+                    (setq calls nil)
+                    (with-current-buffer source (setq-local zr-erc-link-open-callbacks nil))
+                    (should-error (zr-erc-link-open) :type 'user-error)
+                    (with-current-buffer source
+                      (kill-local-variable 'zr-erc-link-open-callbacks))
+                    (setq-local zr-erc-link-open-callbacks nil)
+                    (should-error (zr-erc-link-open) :type 'user-error))))
             (erc-zr-link-mode -1)))))))
 
 (ert-deftest zr-erc-views-truncation-does-not-activate-partial-links ()
@@ -396,14 +428,14 @@
             (let ((zr-erc-link-rules '((:regexp "https?://[^[:space:]]+" :type file)))
                   (zr-erc-views-message-max-length 14))
               (zr-erc-views-test--insert "bot" "https://example.test/long.png")
-              (dolist (frontend '(ordinary speedbar))
-                (with-temp-buffer
-                  (if (eq frontend 'ordinary) (zr-erc-views-mode) (speedbar-mode))
-                  (zr-erc-views--render 'notifications (eq frontend 'speedbar))
-                  (should (string-search "https://examp…" (buffer-string)))
-                  (should-not (text-property-not-all (point-min) (point-max) 'erc-callback nil))
-                  (goto-char (point-max))
-                  (should-error (zr-erc-link-open) :type 'user-error)))))
+
+              (with-temp-buffer
+                (speedbar-mode)
+                (zr-erc-views--render 'notifications)
+                (should (string-search "https://examp…" (buffer-string)))
+                (should-not (text-property-not-all (point-min) (point-max) 'erc-callback nil))
+                (goto-char (point-max))
+                (should-error (zr-erc-link-open) :type 'user-error))))
         (erc-zr-link-mode -1)))))
 
 (ert-deftest zr-erc-views-tag-links-survive-formatting-and-respect-truncation ()
@@ -422,27 +454,27 @@
               (let ((message (zr-erc-views-test--insert
                               "bot" "hello"
                               "+image=https://example.test/tag.png;+duplicate=https://example.test/tag.png")))
-                (dolist (frontend '(ordinary speedbar))
-                  (with-temp-buffer
-                    (if (eq frontend 'ordinary) (zr-erc-views-mode) (speedbar-mode))
-                    (zr-erc-views--render 'notifications (eq frontend 'speedbar))
-                    (goto-char (point-min)) (search-forward "Hi [file]") (backward-char)
-                    (let* ((button (button-at (point)))
-                           (item (button-get button 'zr-erc-link-item))
-                           (time (plist-get item :time)))
-                      (should (eq (get-text-property (point) 'zr-erc-views-message) message))
-                      (should (= (length (zr-erc-link--file-buttons (point-min) (point-max))) 1))
-                      (should (equal (plist-get (plist-get item :rule) :headers) '(("X-Tag" . "yes"))))
-                      (cl-letf (((symbol-function 'zr-erc-link--fetch-1)
-                                 (lambda (value &rest _)
-                                   (setq fetched (list (current-buffer) (plist-get value :target)
-                                                       (plist-get value :time))))))
-                        (zr-erc-link-open))
-                      (should (equal fetched (list source "https://example.test/tag.png" time))))
-                    (let ((zr-erc-views-message-max-length 7))
-                      (zr-erc-views--render 'notifications (eq frontend 'speedbar))
-                      (should (string-search "Hi [fi…" (buffer-string)))
-                      (should-not (text-property-not-all (point-min) (point-max) 'erc-callback nil)))))))
+
+                (with-temp-buffer
+                  (speedbar-mode)
+                  (zr-erc-views--render 'notifications)
+                  (goto-char (point-min)) (search-forward "Hi [file]") (backward-char)
+                  (let* ((button (button-at (point)))
+                         (item (button-get button 'zr-erc-link-item))
+                         (time (plist-get item :time)))
+                    (should (eq (get-text-property (point) 'zr-erc-views-message) message))
+                    (should (= (length (zr-erc-link--file-buttons (point-min) (point-max))) 1))
+                    (should (equal (plist-get (plist-get item :rule) :headers) '(("X-Tag" . "yes"))))
+                    (cl-letf (((symbol-function 'zr-erc-link--fetch-1)
+                               (lambda (value &rest _)
+                                 (setq fetched (list (current-buffer) (plist-get value :target)
+                                                     (plist-get value :time))))))
+                      (zr-erc-link-open))
+                    (should (equal fetched (list source "https://example.test/tag.png" time))))
+                  (let ((zr-erc-views-message-max-length 7))
+                    (zr-erc-views--render 'notifications)
+                    (should (string-search "Hi [fi…" (buffer-string)))
+                    (should-not (text-property-not-all (point-min) (point-max) 'erc-callback nil))))))
           (erc-zr-link-mode -1))))))
 
 (ert-deftest zr-erc-views-display-refresh-is-local-and-toggleable ()
@@ -451,7 +483,7 @@
       (zr-erc-views-test--with-conversation "#one"
         (let* ((source (current-buffer))
                (message (zr-erc-views-test--insert "bot" "me: original"))
-               (view (zr-erc-views 'mentions)))
+               (view (zr-erc-views-test--open 'mentions)))
           (with-current-buffer source
             (setq-local zr-erc-display-rules
                         '((:source sender :replace-sender "First")
@@ -463,7 +495,7 @@
                         '((:source sender :replace-sender "Second")
                           (:source body :replace-text "")))
             (zr-erc-display-refresh))
-          (should (string-search "<Second>\nERC [" (buffer-string)))
+          (should (string-suffix-p "<Second>\n" (buffer-string)))
           (with-current-buffer source (erc-zr-display-mode -1))
           (should (string-search "<bot>\nme: original" (buffer-string)))
           (should (eq (current-buffer) view))
@@ -504,38 +536,36 @@
           (let* ((body (concat "me: " (make-string 90 ?x) "\n显式换行"))
                  (message (zr-erc-views-test--insert "bot" body))
                  (window (split-window (selected-window) 28 'right)))
-            (dolist (frontend '(ordinary speedbar))
-              (with-temp-buffer
-                (if (eq frontend 'ordinary)
-                    (progn (zr-erc-views-mode) (zr-erc-views--render 'mentions))
-                  (speedbar-mode)
-                  (let ((speedbar-buffer (current-buffer))
-                        (speedbar-initial-expansion-list-name "ERC Mentions"))
-                    (zr-erc-views--speedbar-sync)))
-                (set-window-buffer window (current-buffer))
-                (with-selected-window window
-                  (goto-char (point-min))
-                  (search-forward "me: ")
-                  (beginning-of-line)
-                  (let ((start (point)) (end (line-end-position))
-                        (text (buffer-string)))
+
+            (with-temp-buffer
+              (progn (speedbar-mode)
+                     (let ((speedbar-buffer (current-buffer))
+                           (speedbar-initial-expansion-list-name "ERC Mentions"))
+                       (zr-erc-views--speedbar-sync)))
+              (set-window-buffer window (current-buffer))
+              (with-selected-window window
+                (goto-char (point-min))
+                (search-forward "me: ")
+                (beginning-of-line)
+                (let ((start (point)) (end (line-end-position))
+                      (text (buffer-string)))
+                  (vertical-motion 1 window)
+                  (should (< start (point) end))
+                  (should (eq (get-text-property (point) 'zr-erc-views-message) message))
+                  (let ((narrow-end (point)))
+                    (window-resize window 6 t)
+                    (goto-char start)
                     (vertical-motion 1 window)
-                    (should (< start (point) end))
-                    (should (eq (get-text-property (point) 'zr-erc-views-message) message))
-                    (let ((narrow-end (point)))
-                      (window-resize window 6 t)
-                      (goto-char start)
-                      (vertical-motion 1 window)
-                      (should (> (point) narrow-end))
-                      (window-resize window -6 t))
-                    (should (equal (buffer-string) text))
-                    (should (string-search body (buffer-substring-no-properties
-                                                (point-min) (point-max))))))
-                (when (eq frontend 'speedbar)
-                  (let ((speedbar-buffer (current-buffer))
-                        (speedbar-initial-expansion-list-name "buffers"))
-                    (zr-erc-views--speedbar-sync))
-                  (should truncate-partial-width-windows))))))))))
+                    (should (> (point) narrow-end))
+                    (window-resize window -6 t))
+                  (should (equal (buffer-string) text))
+                  (should (string-search body (buffer-substring-no-properties
+                                               (point-min) (point-max))))))
+
+              (let ((speedbar-buffer (current-buffer))
+                    (speedbar-initial-expansion-list-name "buffers"))
+                (zr-erc-views--speedbar-sync))
+              (should truncate-partial-width-windows))))))))
 
 (ert-deftest zr-erc-views-expired-originals-do-not-jump-to-another-message ()
   (zr-erc-views-test--with-module
@@ -566,21 +596,21 @@
           (zr-erc-views-test--insert "alice" "discarded")
           (should-not zr-erc-views--messages))))))
 
-(ert-deftest zr-erc-views-single-buffer-switching-and-rule-refresh ()
+(ert-deftest zr-erc-views-speedbar-switching-and-rule-refresh ()
   (save-window-excursion
     (zr-erc-views-test--with-module
       (zr-erc-views-test--with-conversation "#one"
         (zr-erc-views-test--insert "alice" "me: hello")
-        (let ((buffer (zr-erc-views 'mentions)))
+        (let ((buffer (zr-erc-views-test--open 'mentions)))
           (goto-char (point-min))
           (call-interactively (key-binding (kbd "n")))
           (should (= (line-number-at-pos) 2))
           (call-interactively (key-binding (kbd "p")))
           (should (= (point) (point-min)))
-          (should (eq zr-erc-views--view 'mentions))
+          (should (eq (zr-erc-views--speedbar-view) 'mentions))
           (call-interactively (key-binding (kbd "N")))
           (should (eq (current-buffer) buffer))
-          (should (eq zr-erc-views--view 'notifications))
+          (should (eq (zr-erc-views--speedbar-view) 'notifications))
           (zr-erc-views-rules)
           (should (string-search "No messages." (buffer-string)))
           (setq zr-erc-views-rules '((:selector (:sender "^alice$"))))
@@ -588,145 +618,113 @@
           (should (string-search "me: hello" (buffer-string)))
           (should (eq (current-buffer) buffer)))))))
 
-(ert-deftest zr-erc-views-input-is-editable-and-survives-refresh ()
+(ert-deftest zr-erc-views-display-is-read-only-and-preserves-focus ()
   (save-window-excursion
     (zr-erc-views-test--with-module
       (zr-erc-views-test--with-conversation "#one"
-        (let* ((source (current-buffer))
-               (message (zr-erc-views-test--insert "bot" "me: original"))
-               (view (zr-erc-views 'mentions)))
-          (execute-kbd-macro "npmNrgc")
-          (should (equal (zr-erc-views--draft) "npmNrgc"))
-          (backward-char 2)
-          (with-current-buffer source (zr-erc-views-test--insert "bot" "me: new"))
-          (zr-erc-views-refresh)
-          (should (equal (zr-erc-views--draft) "npmNrgc"))
-          (should (= (- (point) zr-erc-views--input-marker) 5))
-          (goto-char (text-property-any (point-min) (point-max)
-                                        'zr-erc-views-message message))
-          (should-error (insert "changed history") :type 'text-read-only)
-          (zr-erc-views-input)
-          (should (eq (current-buffer) view))
-          (should (= (point) (point-max))))))))
+        (let ((source (current-buffer)))
+          (zr-erc-views-test--insert "alice" "hello")
+          (switch-to-buffer source)
+          (goto-char (point-min))
+          (let* ((window (selected-window))
+                 (position (point))
+                 (view (zr-erc-views 'notifications)))
+            (should (eq (current-buffer) source))
+            (should (eq (selected-window) window))
+            (should (= (point) position))
+            (should (get-buffer-window view))
+            (with-current-buffer view
+              (should (derived-mode-p 'speedbar-mode))
+              (should buffer-read-only)
+              (should-error (insert "draft") :type 'buffer-read-only)
+              (should (string-suffix-p "hello\n" (buffer-string)))
+              (should-not (lookup-key zr-erc-views-speedbar-key-map (kbd "i")))
+              (should-not (lookup-key zr-erc-views-speedbar-key-map (kbd "M-RET")))
+              (should-not (commandp (lookup-key zr-erc-views-speedbar-key-map (kbd "C-c C-c")))))
+            (zr-erc-views-test--insert "bob" "arrival")
+            (zr-erc-views-test--await-update)
+            (should (eq (current-buffer) source))
+            (should (eq (selected-window) window))))))))
 
-(ert-deftest zr-erc-views-latest-send-confirms-and-freezes-destination ()
+(ert-deftest zr-erc-track-remap-and-plain-switch-follow-module-lifecycle ()
+  (let ((erc-track-minor-mode t))
+    (zr-erc-views-test--with-module
+      (should (eq (key-binding (kbd "C-c C-SPC")) #'zr-erc-track-switch-buffer))
+      (let (argument)
+        (cl-letf (((symbol-function 'erc-track-switch-buffer)
+                   (lambda (arg) (setq argument arg)))
+                  ((symbol-function 'read-from-minibuffer)
+                   (lambda (&rest _) (error "Plain switching opened input"))))
+          (let ((current-prefix-arg nil))
+            (call-interactively (key-binding (kbd "C-c C-SPC")))))
+        (should (= argument 1))))
+    (should (eq (key-binding (kbd "C-c C-SPC")) #'erc-track-switch-buffer))))
+
+(ert-deftest zr-erc-track-universal-prefix-freezes-destination-through-pruning ()
   (save-window-excursion
     (zr-erc-views-test--with-module
       (zr-erc-views-test--with-server
         (zr-erc-views-test--with-connected-channel "#one"
-          (let ((one (current-buffer))
-                (old (zr-erc-views-test--insert "alice" "first")) sent prompt)
+          (let ((one (current-buffer)) sent prompt)
+            (zr-erc-views-test--insert "alice" "first")
+            (goto-char (point-max)) (insert "one pending")
             (zr-erc-views-test--with-connected-channel "#two"
               (let ((two (current-buffer)))
-                (zr-erc-views-test--insert "bob" "second")
-                (goto-char (point-max)) (insert "source two draft")
+                (zr-erc-views-test--insert "bob" "latest")
+                (goto-char (point-max)) (insert "two pending")
                 (zr-erc-views 'notifications)
-                ;; Copied message properties inside input must not select
-                ;; that old message or bypass latest-target confirmation.
-                (insert (propertize "view draft" 'zr-erc-views-message old))
-                (backward-char)
-                (cl-letf (((symbol-function 'y-or-n-p)
-                           (lambda (question)
-                             (setq prompt question)
+                (cl-letf (((symbol-function 'read-from-minibuffer)
+                           (lambda (question &rest _)
+                             (setq prompt question zr-erc-views-limit 1)
                              (with-current-buffer one
                                (zr-erc-views-test--insert "alice" "intervening arrival"))
                              (zr-erc-views-refresh)
-                             t))
+                             "minibuffer text"))
+                          ((symbol-function 'y-or-n-p)
+                           (lambda (&rest _) (error "Unexpected confirmation")))
                           ((symbol-function 'erc-server-send)
                            (lambda (line &rest _) (push (list (current-buffer) line) sent))))
-                  (should (zr-erc-views-send)))
-                (should (string-search "irc.example #two" prompt))
-                (should (string-empty-p (zr-erc-views--draft)))
+                  (let ((current-prefix-arg '(4)))
+                    (should (call-interactively #'zr-erc-track-switch-buffer))))
+                (should (string-search "Message to irc.example #two: " prompt))
+                (should (eq (current-buffer) two))
                 (should (cl-some (lambda (item)
                                    (and (eq (car item) two)
-                                        (string-search "PRIVMSG #two :view draft" (cadr item))))
+                                        (string-search "PRIVMSG #two :minibuffer text" (cadr item))))
                                  sent))
-                (should (equal (with-current-buffer two (erc-user-input)) "source two draft"))))))))))
+                (should (equal (erc-user-input) "two pending"))
+                (should (= (- (point) erc-input-marker) (length "two pending")))
+                (should (equal (with-current-buffer one (erc-user-input)) "one pending"))))))))))
 
-(ert-deftest zr-erc-views-message-send-selects-original-connection-without-confirmation ()
+(ert-deftest zr-erc-track-numeric-prefix-uses-view-rules-and-original-connection ()
   (save-window-excursion
     (zr-erc-views-test--with-module
       (zr-erc-views-test--with-server
         (zr-erc-views-test--with-connected-channel "#same"
-          (let* ((connection erc-server-process)
-                 (message (zr-erc-views-test--insert "alice" "first")) sent)
+          (let ((connection erc-server-process) sent)
+            (zr-erc-views-test--insert "alice" "first")
             (zr-erc-views-test--with-server
               (zr-erc-views-test--with-connected-channel "#same"
                 (setq erc-session-server "irc.second")
-                (zr-erc-views-test--insert "bob" "second")
-                (zr-erc-views 'notifications)
-                (insert "explicit draft")
-                (goto-char (text-property-any (point-min) (point-max)
-                                              'zr-erc-views-message message))
-                (cl-letf (((symbol-function 'y-or-n-p)
-                           (lambda (&rest _) (error "Unexpected confirmation")))
+                (zr-erc-views-test--insert "alice" "second")
+                (zr-erc-views-test--insert "ignored" "excluded latest")
+                (let ((view (zr-erc-views 'rules)))
+                  (with-current-buffer view
+                    (setq-local zr-erc-views-rules '((:selector (:sender "^alice$"))))))
+                (cl-letf (((symbol-function 'read-from-minibuffer)
+                           (lambda (prompt &rest _)
+                             (should (string-search "irc.example #same" prompt))
+                             "older destination"))
                           ((symbol-function 'erc-server-send)
                            (lambda (line &rest _) (push (cons erc-server-process line) sent))))
-                  (call-interactively (key-binding (kbd "C-c C-c"))))
+                  (let ((current-prefix-arg 2))
+                    (should (call-interactively #'zr-erc-track-switch-buffer))))
                 (should (cl-some (lambda (item)
                                    (and (eq (car item) connection)
-                                        (string-search "PRIVMSG #same :explicit draft" (cdr item))))
-                                 sent))
-                (should (string-empty-p (zr-erc-views--draft)))))))))))
+                                        (string-search "PRIVMSG #same :older destination" (cdr item))))
+                                 sent))))))))))
 
-(ert-deftest zr-erc-views-cancelled-filtered-and-failed-sends-keep-drafts ()
-  (save-window-excursion
-    (zr-erc-views-test--with-module
-      (zr-erc-views-test--with-server
-        (zr-erc-views-test--with-connected-channel "#one"
-          (let ((source (current-buffer)))
-            (zr-erc-views-test--insert "alice" "latest")
-            (goto-char (point-max)) (insert "source draft")
-            (zr-erc-views 'notifications)
-            (insert "retained view draft")
-            (cl-letf (((symbol-function 'y-or-n-p) #'ignore)
-                      ((symbol-function 'erc-server-send)
-                       (lambda (&rest _) (error "Unexpected send"))))
-              (should-not (zr-erc-views-send)))
-            (should (equal (zr-erc-views--draft) "retained view draft"))
-            (let ((filter (lambda (input) (setf (erc-input-sendp input) nil))))
-              (with-current-buffer source (add-hook 'erc-pre-send-functions filter nil t))
-              (unwind-protect
-                  (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
-                            ((symbol-function 'erc-server-send)
-                             (lambda (&rest _) (error "Filtered input reached transport"))))
-                    (should-not (zr-erc-views-send)))
-                (with-current-buffer source (remove-hook 'erc-pre-send-functions filter t))))
-            (should (equal (zr-erc-views--draft) "retained view draft"))
-            (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
-                      ((symbol-function 'erc-server-send)
-                       (lambda (&rest _) (error "Test transport failure"))))
-              (should-error (zr-erc-views-send) :type 'error))
-            (should (equal (zr-erc-views--draft) "retained view draft"))
-            (should (equal (with-current-buffer source (erc-user-input)) "source draft"))))))))
-
-(ert-deftest zr-erc-views-confirmation-rechecks-connection-and-target ()
-  (save-window-excursion
-    (dolist (change '(disconnect target draft))
-      (zr-erc-views-test--with-module
-        (zr-erc-views-test--with-server
-          (zr-erc-views-test--with-connected-channel "#one"
-            (let ((source (current-buffer)))
-              (zr-erc-views-test--insert "alice" "latest")
-              (goto-char (point-max)) (insert "source draft")
-              (zr-erc-views 'notifications)
-              (insert "view draft")
-              (cl-letf (((symbol-function 'y-or-n-p)
-                         (lambda (&rest _)
-                           (pcase change
-                             ('disconnect (delete-process zr-erc-views-test--process))
-                             ('target (with-current-buffer source
-                                        (setq erc-default-recipients '("#elsewhere"))))
-                             ('draft (goto-char (point-max)) (insert " changed")))
-                           t))
-                        ((symbol-function 'erc-server-send)
-                         (lambda (&rest _) (error "Changed context reached transport"))))
-                (should-error (zr-erc-views-send) :type 'user-error))
-              (should (equal (zr-erc-views--draft)
-                             (if (eq change 'draft) "view draft changed" "view draft")))
-              (should (equal (with-current-buffer source (erc-user-input)) "source draft")))))))))
-
-(ert-deftest zr-erc-views-context-action-replies-from-both-frontends ()
+(ert-deftest zr-erc-track-minibuffer-ret-and-meta-ret-send-and-reply ()
   (save-window-excursion
     (zr-erc-views-test--with-module
       (zr-erc-views-test--with-server
@@ -735,61 +733,347 @@
               (erc-zr-reply-mode 1)
               (setq zr-erc-reply--caps '("message-tags"))
               (zr-erc-views-test--with-connected-channel "#one"
-                (let* ((source (current-buffer))
-                       (message (zr-erc-views-test--insert "alice" "original" "msgid=parent"))
-                       (view (zr-erc-views 'notifications)) sent)
-                  (with-current-buffer source
-                    (goto-char (point-max)) (insert "source draft"))
-                  (dolist (frontend '(ordinary speedbar))
-                    (with-current-buffer view
-                      (goto-char (point-max)) (insert "/join #literal-reply"))
-                    (with-temp-buffer
-                      (let ((speedbar-initial-expansion-list-name "ERC Notifications"))
-                        (if (eq frontend 'ordinary) (set-buffer view)
-                          (speedbar-mode)
-                          (let ((speedbar-buffer (current-buffer)))
-                            (zr-erc-views--speedbar-sync)))
-                        (goto-char (text-property-any (point-min) (point-max)
-                                                      'zr-erc-views-message message))
-                        (cl-letf (((symbol-function 'y-or-n-p)
-                                   (lambda (&rest _) (error "Message reply asked for confirmation"))))
-                          (call-interactively (key-binding (kbd "M-RET"))))))
-                    (should (string-empty-p (with-current-buffer view (zr-erc-views--draft))))
-                    (should (equal (with-current-buffer source (erc-user-input)) "source draft")))
-                  (setq sent (with-current-buffer (process-buffer zr-erc-views-test--process)
-                               (mapcar #'car erc-server-flood-queue)))
-                  (should (= (cl-count-if
-                              (lambda (line)
-                                (string-search "@+reply=parent PRIVMSG #one :/join #literal-reply" line))
-                              sent) 2)))))
+                (let ((source (current-buffer)))
+                  (zr-erc-views-test--insert "alice" "original" "msgid=parent")
+                  (goto-char (point-max)) (insert "source pending")
+                  (zr-erc-views 'notifications)
+                  (dolist (reply '(nil t))
+                    (cl-letf (((symbol-function 'read-from-minibuffer)
+                               (lambda (_prompt _initial map &rest _)
+                                 (when reply
+                                   (setq zr-erc-views-limit 1)
+                                   (zr-erc-views-test--insert "bob" "newer" "msgid=later")
+                                   (cl-letf (((symbol-function 'exit-minibuffer) #'ignore)
+                                             ((symbol-function 'minibuffer-contents-no-properties)
+                                              (lambda () "/join #literal-reply")))
+                                     (call-interactively (lookup-key map (kbd "M-RET")))))
+                                 (if reply "/join #literal-reply" "normal message"))))
+                      (should (zr-erc-track-switch-buffer '(4))))
+                    (should (eq (current-buffer) source))
+                    (should (equal (erc-user-input) "source pending")))
+                  (let ((sent (with-current-buffer (process-buffer erc-server-process)
+                                (mapcar #'car erc-server-flood-queue))))
+                    (should (member "PRIVMSG #one :normal message\r\n" sent))
+                    (should (member "@+reply=parent PRIVMSG #one :/join #literal-reply\r\n" sent))
+                    (should-not (cl-some (lambda (line) (string-prefix-p "JOIN #literal-reply" line))
+                                         sent))))))
           (erc-zr-reply-mode -1))))))
+
+(ert-deftest zr-erc-track-prefix-without-view-uses-default ()
+  (zr-erc-views-test--with-module
+    (zr-erc-views-test--with-server
+      (zr-erc-views-test--with-connected-channel "#one"
+        (let ((zr-erc-views-default-view 'notifications) sent)
+          (zr-erc-views-test--insert "alice" "latest")
+          (cl-letf (((symbol-function 'read-from-minibuffer) (lambda (&rest _) "default view"))
+                    ((symbol-function 'erc-server-send)
+                     (lambda (line &rest _) (push line sent))))
+            (should (zr-erc-track-switch-buffer '(4))))
+          (should-not (get-buffer "*ERC Views*"))
+          (should (member "PRIVMSG #one :default view" sent)))))))
+
+(ert-deftest zr-erc-track-invalid-prefix-and-empty-view-do-not-open-input ()
+  (zr-erc-views-test--with-module
+    (cl-letf (((symbol-function 'read-from-minibuffer)
+               (lambda (&rest _) (error "Invalid target opened input"))))
+      (dolist (arg '(0 -1 2 (4)))
+        (should-error (zr-erc-track-switch-buffer arg) :type 'user-error)))))
+
+(ert-deftest zr-erc-track-cancelled-and-failed-input-preserves-source-draft ()
+  (dolist (failure '(cancel blank filter transport disconnect target))
+    (zr-erc-views-test--with-module
+      (zr-erc-views-test--with-server
+        (zr-erc-views-test--with-connected-channel "#one"
+          (let ((source (current-buffer)) (zr-erc-views-default-view 'notifications)
+                (attempts 0))
+            (zr-erc-views-test--insert "alice" "latest"
+                                       "msgid=parent")
+            (goto-char (point-max)) (insert "source pending")
+            (when (eq failure 'filter)
+              (add-hook 'erc-pre-send-functions
+                        (lambda (input) (setf (erc-input-sendp input) nil)) nil t))
+            (cl-letf (((symbol-function 'read-from-minibuffer)
+                       (lambda (_prompt _initial _map &rest _)
+                         (pcase failure
+                           ('cancel (signal 'quit nil))
+                           ('disconnect (delete-process erc-server-process))
+                           ('target (setq erc-default-recipients '("#elsewhere"))))
+                         (if (eq failure 'blank) " " "failed text")))
+                      ((symbol-function 'erc-server-send)
+                       (lambda (&rest _)
+                         (cl-incf attempts)
+                         (error "Transport failure or unexpected send"))))
+              (if (eq failure 'cancel)
+                  (should (eq (condition-case nil (zr-erc-track-switch-buffer '(4))
+                                (quit 'cancelled)) 'cancelled))
+                (should-error (zr-erc-track-switch-buffer '(4))
+                              :type (if (eq failure 'transport) 'error 'user-error))))
+            (should (= attempts (if (eq failure 'transport) 1 0)))
+            (should (eq (current-buffer) source))
+            (should (equal (erc-user-input) "source pending"))
+            (should (= (- (point) erc-input-marker) (length "source pending")))))))))
+
+(ert-deftest zr-erc-track-highlight-keeps-the-captured-message-and-focus ()
+  (save-window-excursion
+    (zr-erc-views-test--with-module
+      (zr-erc-views-test--with-server
+        (zr-erc-views-test--with-connected-channel "#one"
+          (let ((source (current-buffer))
+                (message (zr-erc-views-test--insert "alice" "chosen message" "msgid=chosen")))
+            (zr-erc-views-test--insert "alice" "latest message" "msgid=latest")
+            (goto-char (point-max)) (insert "pending draft")
+            (goto-char (+ erc-input-marker 5))
+            (let* ((window (selected-window))
+                   (view (zr-erc-views 'notifications))
+                   (view-point (with-current-buffer view (point))))
+              (cl-letf (((symbol-function 'read-from-minibuffer)
+                         (lambda (prompt &rest _)
+                           (should (equal prompt "Message to irc.example #one: "))
+                           (with-current-buffer view
+                             (let ((overlay zr-erc-views--selection-overlay))
+                               (should (overlayp overlay))
+                               (should (eq (overlay-get overlay 'face) 'highlight))
+                               (should (eq (get-text-property (overlay-start overlay)
+                                                              'zr-erc-views-message) message))
+                               (should (eq (get-text-property (1- (overlay-end overlay))
+                                                              'zr-erc-views-message) message))
+                               (should (= (point) view-point))))
+                           (zr-erc-views-test--insert "bob" "new arrival")
+                           (zr-erc-views-refresh)
+                           (with-current-buffer view
+                             (should (eq (get-text-property
+                                          (overlay-start zr-erc-views--selection-overlay)
+                                          'zr-erc-views-message) message)))
+                           (should (eq (current-buffer) source))
+                           (should (eq (selected-window) window))
+                           "quick message"))
+                        ((symbol-function 'erc-server-send) #'ignore))
+                (should (zr-erc-track-switch-buffer 2)))
+              (with-current-buffer view (should-not zr-erc-views--selection-overlay))
+              (should (eq (selected-window) window))
+              (should (eq (current-buffer) source))
+              (should (equal (erc-user-input) "pending draft"))
+              (should (= (- (point) erc-input-marker) 5)))))))))
+
+(ert-deftest zr-erc-track-highlight-clears-on-cancel-and-send-failure ()
+  (dolist (failure '(cancel transport))
+    (save-window-excursion
+      (zr-erc-views-test--with-module
+        (zr-erc-views-test--with-server
+          (zr-erc-views-test--with-connected-channel "#one"
+            (zr-erc-views-test--insert "alice" "latest")
+            (let ((view (zr-erc-views 'notifications))
+                  (input (generate-new-buffer " *views-cancel-input*"))
+                  context-overlay)
+              (unwind-protect
+                  (progn
+                    (display-buffer input)
+                    (cl-letf (((symbol-function 'zr-erc-views--selection-visible-p) #'ignore)
+                              ((symbol-function 'read-from-minibuffer)
+                               (lambda (&rest _)
+                                 (with-current-buffer view
+                                   (should (overlayp zr-erc-views--selection-overlay)))
+                                 (with-current-buffer input
+                                   (insert "retained input")
+                                   (zr-erc-views--setup-input-context)
+                                   (setq context-overlay
+                                         (plist-get zr-erc-views--input-origin :context-overlay))
+                                   (should (overlayp context-overlay)))
+                                 (if (eq failure 'cancel) (signal 'quit nil) "failed text")))
+                              ((symbol-function 'erc-server-send)
+                               (lambda (&rest _) (error "Transport failed"))))
+                      (if (eq failure 'cancel)
+                          (should (eq (condition-case nil (zr-erc-track-switch-buffer '(4))
+                                        (quit 'cancelled)) 'cancelled))
+                        (should-error (zr-erc-track-switch-buffer '(4)) :type 'error)))
+                    (with-current-buffer view (should-not zr-erc-views--selection-overlay))
+                    (should-not (overlay-buffer context-overlay))
+                    (with-current-buffer input
+                      (should-not (memq #'zr-erc-views--show-context post-command-hook))))
+                (kill-buffer input)))))))))
+
+(ert-deftest zr-erc-views-highlight-does-not-follow-a-pruned-message ()
+  (zr-erc-views-test--with-module
+    (zr-erc-views-test--with-conversation "#one"
+      (let* ((source (current-buffer))
+             (message (zr-erc-views-test--insert "alice" "repeated preview")))
+        (with-temp-buffer
+          (speedbar-mode)
+          (let ((speedbar-buffer (current-buffer))
+                (speedbar-initial-expansion-list-name "ERC Notifications")
+                (zr-erc-views--selection message))
+            (zr-erc-views--speedbar-sync)
+            (should (overlayp zr-erc-views--selection-overlay))
+            (with-current-buffer source
+              (let ((zr-erc-views-limit 1))
+                (zr-erc-views-test--insert "alice" "repeated preview")))
+            (zr-erc-views--speedbar-sync)
+            (should-not zr-erc-views--selection-overlay)))))))
+
+(ert-deftest zr-erc-views-offscreen-context-defaults-to-minibuffer ()
+  (should (eq (default-value 'zr-erc-views-context-when-offscreen) t))
+  (should (eq (default-value 'zr-erc-views-scroll-to-selection) t))
+  (zr-erc-views-test--with-context
+    (let ((point-before (point)) (start-before (window-start window)))
+      (with-current-buffer input (zr-erc-views--setup-input-context))
+      (let ((overlay (plist-get zr-erc-views--input-origin :context-overlay)))
+        (should (eq (overlay-buffer overlay) input))
+        (should (eq (overlay-get overlay 'window) other))
+        (should (string-search "alice: original message" (overlay-get overlay 'before-string)))
+        (should (= (overlay-start overlay) (overlay-end overlay)))
+        (with-current-buffer input
+          (should (equal (buffer-string) "draft text"))
+          (should (memq #'zr-erc-views--show-context post-command-hook)))
+        (should (= (point) point-before))
+        (should (= (window-start window) start-before))
+        (zr-erc-views--clear-context zr-erc-views--input-origin t)
+        (should-not (overlay-buffer overlay))
+        (with-current-buffer input
+          (should-not (memq #'zr-erc-views--show-context post-command-hook)))))))
+
+(ert-deftest zr-erc-views-visible-highlight-suppresses-context ()
+  (zr-erc-views-test--with-context
+    (set-window-buffer other view)
+    (let ((start (with-current-buffer view
+                   (text-property-any (point-min) (point-max) 'zr-erc-views-message message))))
+      (set-window-start other start)
+      (set-window-point other start)
+      (should (zr-erc-views--selection-visible-p))
+      (zr-erc-views--show-context)
+      (should-not (plist-get zr-erc-views--input-origin :context-overlay))
+      (set-window-buffer other input)
+      (zr-erc-views--show-context)
+      (should (overlayp (plist-get zr-erc-views--input-origin :context-overlay)))
+      (set-window-buffer other view)
+      (set-window-start other start)
+      (set-window-point other start)
+      (zr-erc-views--show-context)
+      (should-not (plist-get zr-erc-views--input-origin :context-overlay)))))
+
+(ert-deftest zr-erc-views-partially-visible-message-needs-no-context ()
+  (zr-erc-views-test--with-context
+    (setf (zr-erc-views--message-body message)
+          (mapconcat #'identity (make-list 80 "long message line") "\n"))
+    (with-current-buffer view (zr-erc-views--render 'notifications))
+    (set-window-buffer other view)
+    (let ((middle (with-current-buffer view
+                    (goto-char (point-min)) (search-forward "long message line")
+                    (forward-line 4) (point))))
+      (set-window-start other middle)
+      (set-window-point other middle)
+      (should (zr-erc-views--selection-visible-p))
+      (zr-erc-views--show-context)
+      (should-not (plist-get zr-erc-views--input-origin :context-overlay)))))
+
+(ert-deftest zr-erc-views-context-overlay-is-window-local-and-optional ()
+  (zr-erc-views-test--with-context
+    (let ((zr-erc-views-context-when-offscreen 'overlay)
+          (text (buffer-string)) (position (point)))
+      (set-window-buffer other editor)
+      (set-window-point window position)
+      (zr-erc-views--show-context)
+      (let* ((overlay (plist-get zr-erc-views--input-origin :context-overlay))
+             (start (overlay-start overlay)))
+        (should (eq (overlay-buffer overlay) editor))
+        (should (eq (overlay-get overlay 'window) window))
+        (should (string-search "alice: original message" (get-char-property start 'display window)))
+        (should-not (get-char-property start 'display other))
+        (should (equal (buffer-string) text))
+        (should (= (point) position))
+        (set-window-point window start)
+        (zr-erc-views--show-context)
+        (should (string-search "alice: original message"
+                               (overlay-get (plist-get zr-erc-views--input-origin :context-overlay)
+                                            'before-string)))
+        (let ((zr-erc-views-context-when-offscreen nil))
+          (zr-erc-views--show-context))
+        (should-not (plist-get zr-erc-views--input-origin :context-overlay))))))
+
+(ert-deftest zr-erc-views-scrolling-to-selection-is-optional ()
+  (zr-erc-views-test--with-context
+    (let ((latest (copy-zr-erc-views--message message)))
+      (setf (zr-erc-views--message-body latest) "latest message")
+      (setq zr-erc-views--messages (list latest message))
+      (with-current-buffer view (zr-erc-views--render 'notifications))
+      (set-window-buffer other view)
+      (let ((start (with-current-buffer view
+                     (text-property-any (point-min) (point-max) 'zr-erc-views-message message)))
+            (latest-start (with-current-buffer view
+                            (text-property-any (point-min) (point-max) 'zr-erc-views-message latest)))
+            (point-before (point)))
+        (set-window-start other latest-start)
+        (set-window-point other latest-start)
+        (zr-erc-views--highlight-selection)
+        (should (= (window-start other) latest-start))
+        (should-not (zr-erc-views--selection-visible-p))
+        (let ((zr-erc-views-scroll-to-selection t))
+          (zr-erc-views--highlight-selection))
+        (should (= (window-start other) start))
+        (should (zr-erc-views--selection-visible-p))
+        (should (eq (selected-window) window))
+        (should (= (point) point-before))))))
+
+(ert-deftest zr-erc-track-minibuffer-checks-keep-invalid-input-open ()
+  (dolist (failure '(blank missing-id reply-disabled capability))
+    (zr-erc-views-test--with-module
+      (zr-erc-views-test--with-server
+        (unwind-protect
+            (progn
+              (when (eq failure 'capability)
+                (erc-zr-reply-mode 1)
+                (setq zr-erc-reply--caps nil))
+              (zr-erc-views-test--with-connected-channel "#one"
+                (let ((zr-erc-views--input-origin
+                       (list :buffer (current-buffer) :process erc-server-process
+                             :target "#one" :reply-id (unless (eq failure 'missing-id) "parent")))
+                      (zr-erc-views--reply nil)
+                      exited feedback)
+                  (cl-letf (((symbol-function 'minibuffer-contents-no-properties)
+                             (lambda () (if (eq failure 'blank) " " "retained text")))
+                            ((symbol-function 'minibuffer-message)
+                             (lambda (format &rest args) (setq feedback (apply #'format format args))))
+                            ((symbol-function 'exit-minibuffer) (lambda () (setq exited t))))
+                    (call-interactively (lookup-key zr-erc-views-minibuffer-map
+                                                    (kbd (if (eq failure 'blank) "RET" "M-RET")))))
+                  (should-not exited)
+                  (should-not zr-erc-views--reply)
+                  (should (string-search
+                           (pcase failure
+                             ('blank "empty") ('missing-id "message ID")
+                             ('reply-disabled "Enable") ('capability "message-tags"))
+                           feedback)))))
+          (erc-zr-reply-mode -1))))))
+
+(ert-deftest zr-erc-track-normal-input-retains-erc-command-processing ()
+  (zr-erc-views-test--with-module
+    (zr-erc-views-test--with-server
+      (zr-erc-views-test--with-connected-channel "#one"
+        (let ((zr-erc-views-default-view 'notifications) sent)
+          (zr-erc-views-test--insert "alice" "latest")
+          (cl-letf (((symbol-function 'read-from-minibuffer)
+                     (lambda (&rest _) "/msg #elsewhere hello"))
+                    ((symbol-function 'erc-server-send)
+                     (lambda (line &rest _) (push line sent))))
+            (should (zr-erc-track-switch-buffer '(4))))
+          (should (member "PRIVMSG #elsewhere :hello" sent)))))))
 
 (ert-deftest zr-erc-views-default-view-and-explicit-selection ()
   (save-window-excursion
-    (let ((speedbar-prefer-window t)
-          (speedbar-verbosity-level 0))
-      (unwind-protect
-          (zr-erc-views-test--with-module
-            (zr-erc-views-test--with-conversation "#one"
-              (zr-erc-views-test--insert "bot" "me: hello")
-              (setq zr-erc-views-rules '((:selector (:sender "^bot$"))))
-              (let ((buffer (zr-erc-views)))
-                (should (eq zr-erc-views--view 'rules))
-                (should-error (zr-erc-views 'channel) :type 'user-error)
-                (should (string-search "me: hello" (buffer-string)))
-                (zr-erc-views-speedbar)
-                (should (eq (zr-erc-views--speedbar-view) 'rules))
-                (let ((zr-erc-views-default-view 'notifications))
-                  (zr-erc-views)
-                  (should (eq (current-buffer) buffer))
-                  (should (eq zr-erc-views--view 'notifications))
-                  (zr-erc-views-speedbar)
-                  (should (eq (zr-erc-views--speedbar-view) 'notifications))
-                  (zr-erc-views-speedbar 'mentions)
-                  (should (eq (zr-erc-views--speedbar-view) 'mentions))
-                  (zr-erc-views 'mentions)
-                  (should (eq zr-erc-views--view 'mentions))))))
-        (speedbar-window-mode -1)))))
+    (zr-erc-views-test--with-module
+      (zr-erc-views-test--with-conversation "#one"
+        (zr-erc-views-test--insert "bot" "me: hello")
+        (setq zr-erc-views-rules '((:selector (:sender "^bot$"))))
+        (let ((buffer (zr-erc-views-test--open)))
+          (should (eq (zr-erc-views--speedbar-view) 'rules))
+          (should (eq buffer speedbar-buffer))
+          (should-error (zr-erc-views-test--open 'channel) :type 'user-error)
+          (should (string-search "me: hello" (buffer-string)))
+          (let ((zr-erc-views-default-view 'notifications))
+            (zr-erc-views-test--open)
+            (should (eq (current-buffer) buffer))
+            (should (eq (zr-erc-views--speedbar-view) 'notifications))
+            (zr-erc-views-test--open 'mentions)
+            (should (eq (zr-erc-views--speedbar-view) 'mentions))))))))
 
 (ert-deftest zr-erc-views-body-limit-preserves-full-message-and-formatting ()
   (save-window-excursion
@@ -802,7 +1086,6 @@
                   (:source body :regexp "important-tail" :replace-text "shown-tail"))))
           (erc-zr-display-mode 1)
           (let* ((message (zr-erc-views-test--insert "bot" body))
-                 (source (current-buffer))
                  (original (buffer-string)))
             (dolist (limit '(300 12 1 0 nil))
               (let ((zr-erc-views-message-max-length limit)
@@ -811,30 +1094,25 @@
                                 (12 "me: 中文 xxxx…")
                                 (1 "…") (0 "")
                                 (_ (concat "me: 中文 " (make-string 340 ?x) "\nshown-tail")))))
-                (dolist (frontend '(ordinary speedbar))
-                  (with-temp-buffer
-                    (if (eq frontend 'ordinary) (zr-erc-views-mode) (speedbar-mode))
-                    (zr-erc-views--render 'rules (eq frontend 'speedbar))
-                    (let* ((start (text-property-any (point-min) (point-max)
-                                                    'zr-erc-views-message message))
-                           (end (1- (next-single-property-change
-                                     start 'zr-erc-views-message nil (point-max)))))
-                      (goto-char start)
-                      (should (search-forward "<Alias>" (line-end-position) t))
-                      (if (string-empty-p expected)
-                          (should (= (point) end))
-                        (forward-line)
-                        (should (equal (buffer-substring-no-properties (point) end) expected)))
-                      (when (or (null limit) (> limit 6))
-                        (search-forward "中文" end t)
-                        (should (memq 'erc-bold-face
-                                      (get-text-property (match-beginning 0) 'face))))
-                      (if (eq frontend 'speedbar)
-                          (should (eq (get-text-property start 'speedbar-token) message))
-                        (goto-char start)
-                        (zr-erc-views-visit)
-                        (should (eq (current-buffer) source))
-                        (should (= (point) (zr-erc-views--message-marker message)))))))))
+
+                (with-temp-buffer
+                  (speedbar-mode)
+                  (zr-erc-views--render 'rules)
+                  (let* ((start (text-property-any (point-min) (point-max)
+                                                   'zr-erc-views-message message))
+                         (end (1- (next-single-property-change
+                                   start 'zr-erc-views-message nil (point-max)))))
+                    (goto-char start)
+                    (should (search-forward "<Alias>" (line-end-position) t))
+                    (if (string-empty-p expected)
+                        (should (= (point) end))
+                      (forward-line)
+                      (should (equal (buffer-substring-no-properties (point) end) expected)))
+                    (when (or (null limit) (> limit 6))
+                      (search-forward "中文" end t)
+                      (should (memq 'erc-bold-face
+                                    (get-text-property (match-beginning 0) 'face))))
+                    (should (eq (get-text-property start 'speedbar-token) message))))))
             (should (equal (zr-erc-views--message-body message) body))
             (should (equal (zr-erc-views--selected 'rules) (list message)))
             (should (equal (zr-erc-views--selected 'mentions) (list message)))
@@ -848,7 +1126,7 @@
              (second (zr-erc-views-test--insert "bob" "me: second\ncontinued"))
              (source (current-buffer)))
         (with-temp-buffer
-          (zr-erc-views-mode)
+          (speedbar-mode)
           (zr-erc-views--render 'mentions)
           (goto-char (point-min))
           (search-forward "continued")
@@ -868,7 +1146,7 @@
       (zr-erc-views-test--with-conversation "#one"
         (let ((alice (zr-erc-views-test--insert "alice" (concat "me: " (make-string 40 ?x))))
               (bob (zr-erc-views-test--insert "bob" "me: excluded")))
-          (zr-erc-views 'rules)
+          (zr-erc-views-test--open 'rules)
           (setq-local zr-erc-views-rules '((:selector (:sender "^alice$")))
                       zr-erc-views-message-max-length 12)
           (zr-erc-views-refresh)
@@ -876,32 +1154,19 @@
           (should-not (text-property-any (point-min) (point-max) 'zr-erc-views-message bob))
           (should (string-search "\nme: xxxxxxx…\n" (buffer-string))))))))
 
-(ert-deftest zr-erc-views-arrivals-preserve-draft-point-in-saved-excursions ()
+(ert-deftest zr-erc-views-arrivals-follow-end-in-saved-excursions ()
   (save-window-excursion
     (zr-erc-views-test--with-module
       (zr-erc-views-test--with-conversation "#one"
-        (let ((one (current-buffer)))
-          (dotimes (i 35)
-            (zr-erc-views-test--insert "bot" (format "me: initial %d" i)))
-          (zr-erc-views-test--with-conversation "#two"
-            (let ((two (current-buffer)))
-              (zr-erc-views 'mentions)
-              (insert "my draft")
-              (dolist (offset '(0 5 8))
-                (goto-char (+ zr-erc-views--input-marker offset))
-                (with-current-buffer (if (= offset 5) one two)
-                  (zr-erc-views-test--insert "bot" (format "me: arrival %d" offset)))
-                ;; An outer caller's saved point must survive after the timer
-                ;; returns, including when the destination in the prompt changes.
-                (save-excursion (zr-erc-views-test--await-update))
-                (should (equal (zr-erc-views--draft) "my draft"))
-                (should (= (- (point) zr-erc-views--input-marker) offset)))
-              (delete-region zr-erc-views--input-marker (point-max))
-              (with-current-buffer one (zr-erc-views-test--insert "bot" "me: latest"))
-              (save-excursion (zr-erc-views-test--await-update))
-              (should (= (point) (point-max)))
-              (should (= (window-point) (point-max)))
-              (should (string-search "me: latest" (buffer-string))))))))))
+        (let ((source (current-buffer)))
+          (zr-erc-views-test--insert "bot" "me: initial")
+          (zr-erc-views-test--open 'mentions)
+          (goto-char (point-max))
+          (with-current-buffer source (zr-erc-views-test--insert "bot" "me: latest"))
+          (save-excursion (zr-erc-views-test--await-update))
+          (should (= (point) (point-max)))
+          (should (= (window-point) (point-max)))
+          (should (string-search "me: latest" (buffer-string))))))))
 
 (ert-deftest zr-erc-views-arrivals-preserve-history-in-each-window ()
   (save-window-excursion
@@ -911,13 +1176,13 @@
           (dotimes (_i 35)
             (setf (zr-erc-views--message-time
                    (zr-erc-views-test--insert "bot" "me: repeated preview")) stamp))
-          (zr-erc-views 'mentions)
+          (zr-erc-views-test--open 'mentions)
           (let* ((messages (reverse zr-erc-views--messages))
-                 (other (split-window-right))
+                 (other (split-window (get-largest-window) nil 'right))
                  (windows (list (selected-window) other)) anchors)
             (cl-loop for window in windows for index in '(5 15) do
                      (let* ((start (text-property-any (point-min) (point-max)
-                                                     'zr-erc-views-message (nth index messages)))
+                                                      'zr-erc-views-message (nth index messages)))
                             (position (+ 4 (text-property-any
                                             (point-min) (point-max) 'zr-erc-views-message
                                             (nth (+ index 2) messages)))))
@@ -946,7 +1211,7 @@
               (let ((source (current-buffer)) (zr-erc-views-limit 35))
                 (dotimes (i 35)
                   (zr-erc-views-test--insert "bot" (format "me: initial %d" i)))
-                (zr-erc-views-speedbar 'mentions)
+                (zr-erc-views-test--open 'mentions)
                 (goto-char (point-max))
                 (with-current-buffer source (zr-erc-views-test--insert "bot" "me: latest"))
                 (save-excursion (zr-erc-views-test--await-update))
@@ -971,7 +1236,7 @@
                     erc-channel-topic "")
               (let ((source (current-buffer)))
                 (zr-erc-views-test--insert "alice" "me: hello")
-                (zr-erc-views-speedbar 'mentions)
+                (zr-erc-views-test--open 'mentions)
                 (should (eq (current-buffer) speedbar-buffer))
                 (should (eq (key-binding (kbd "RET")) #'zr-erc-views-visit))
                 (should (string-search "me: hello" (buffer-string)))
@@ -988,11 +1253,6 @@
                 (should (eq (get-text-property (point) 'zr-erc-views-id)
                             (zr-erc-views--message-id (car zr-erc-views--messages))))
                 (speedbar-get-focus)
-                (call-interactively (key-binding (kbd "i")))
-                (should (derived-mode-p 'zr-erc-views-mode))
-                (insert "speedbar input draft")
-                (speedbar-get-focus)
-                (should (equal (zr-erc-views--draft) "speedbar input draft"))
                 (with-current-buffer source
                   (setq-local zr-erc-display-rules
                               '((:source sender :replace-sender "Alias")
@@ -1028,7 +1288,7 @@
                     (progn
                       (erc-zr-link-mode 1)
                       (zr-erc-views-test--insert "bot" "https://example.test/window.png")
-                      (zr-erc-views-speedbar 'notifications)
+                      (zr-erc-views-test--open 'notifications)
                       (cl-letf (((symbol-function 'zr-erc-link--fetch-1)
                                  (lambda (item &rest _)
                                    (push (list (current-buffer) (plist-get item :target)) calls))))
