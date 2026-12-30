@@ -123,6 +123,8 @@ or clicking a message visits its original ERC text. If ERC has truncated
 the original or its buffer has been killed, navigation reports that the
 original is unavailable. Messages show their time, network/server,
 channel, sender and body, retaining explicit newlines and IRC text styles.
+Messages follow one another without added blank lines; an empty body shows
+only its metadata header.
 Readers at the end follow new messages; readers elsewhere keep their place.
 
 Both displays wrap visually to their own window widths, including narrow

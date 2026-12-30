@@ -334,7 +334,7 @@ OUTGOING means the local send hook is calling us."
               (or (plist-get context :network) (plist-get context :server) "ERC")
               (plist-get context :target) nick)
       'face 'bold)
-     "\n" body)))
+     (unless (string-empty-p body) (concat "\n" body)))))
 
 (defun zr-erc-views--visit (message)
   "Visit MESSAGE's original text, rejecting expired or truncated sources."
@@ -391,8 +391,7 @@ OUTGOING means the local send hook is calling us."
           (insert-text-button label 'type 'zr-erc-views-message
                               'zr-erc-views-message message)
           (insert "\n"))
-        (put-text-property start (point) 'zr-erc-views-message message)
-        (insert "\n")))))
+        (put-text-property start (point) 'zr-erc-views-message message)))))
 
 (defun zr-erc-views--anchor (position)
   "Save POSITION relative to its message, or as an absolute fallback."
