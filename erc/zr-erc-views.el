@@ -11,8 +11,10 @@
 ;; messages in open conversations; this is independent of desktop alerts.
 ;; Source conversations with zr-display enabled also format these views.
 ;; Native ERC and zr-link buttons retain their original callback targets.
-;; Speedbar wraps visually to its window width without moving focus.  Use
-;; `zr-erc-track-switch-buffer' globally: without a prefix it switches ERC
+;; Speedbar wraps visually to its window width without moving focus.
+;; Opening a view shows the latest messages; arrivals follow the bottom
+;; while browsing older messages preserves the reading position.
+;; Use `zr-erc-track-switch-buffer' globally: without a prefix it switches ERC
 ;; buffers; with a prefix it reads a message in the minibuffer.  RET sends
 ;; normally and M-RET replies to the message selected on invocation.
 ;; Loading the library does not enable collection or open a window.
@@ -805,6 +807,12 @@ following the insertion."
           (setq zr-erc-views--selection-overlay nil)))))
   (zr-erc-views--show-context))
 
+(defun zr-erc-views--scroll-to-end (window)
+  "Show the latest messages in WINDOW without changing focus."
+  (with-selected-window window
+    (goto-char (point-max))
+    (recenter -1)))
+
 (defun zr-erc-views--render (view)
   "Replace the current buffer with VIEW, preserving the reader's position.
 Readers at the end follow new messages; readers elsewhere keep their
@@ -827,8 +835,9 @@ message and window position."
     (goto-char (zr-erc-views--restore anchor))
     (dolist (entry windows)
       (pcase-let ((`(,window ,start ,position) entry))
-        (set-window-point window (zr-erc-views--restore position))
-        (unless (nth 3 position)
+        (if (nth 3 position)
+            (zr-erc-views--scroll-to-end window)
+          (set-window-point window (zr-erc-views--restore position))
           (set-window-start window (zr-erc-views--restore start) t))))
     (zr-erc-views--highlight-selection)))
 
@@ -910,7 +919,8 @@ message and window position."
 VIEW defaults to `zr-erc-views-default-view'.  With a prefix argument,
 prompt for it.
 Use Speedbar's own window/frame preference and preserve other displays
-without moving focus to Speedbar."
+without moving focus to Speedbar.  Start at the latest messages; arrivals
+follow the bottom until you move up to read older messages."
   (interactive (list (when current-prefix-arg
                        (intern (completing-read "ERC view: "
                                                 '("mentions" "notifications" "rules")
@@ -924,7 +934,11 @@ without moving focus to Speedbar."
   (save-selected-window
     (speedbar 1)
     (speedbar-change-initial-expansion-list (cdr (assq view zr-erc-views--displays)))
-    (zr-erc-views--speedbar-sync))
+    (zr-erc-views--speedbar-sync)
+    (with-current-buffer speedbar-buffer
+      (goto-char (point-max))
+      (dolist (window (get-buffer-window-list speedbar-buffer nil t))
+        (zr-erc-views--scroll-to-end window))))
   speedbar-buffer)
 
 ;;;###autoload (autoload 'erc-zr-views-mode "zr-erc-views" nil t)

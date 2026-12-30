@@ -1168,6 +1168,42 @@
           (should (= (window-point) (point-max)))
           (should (string-search "me: latest" (buffer-string))))))))
 
+(ert-deftest zr-erc-views-opens-at-end-and-follows-without-taking-focus ()
+  (save-window-excursion
+    (zr-erc-views-test--with-module
+      (zr-erc-views-test--with-conversation "#one"
+        (let ((source (current-buffer))
+              (zr-erc-views-rules '((:selector (:target "^#one$")))))
+          (dotimes (i 35)
+            (zr-erc-views-test--insert "bot" (format "me: initial %d" i)))
+          (switch-to-buffer source)
+          (goto-char (point-min))
+          (let ((origin (selected-window)) (position (point)))
+            (dolist (view '(nil mentions notifications rules))
+              (let* ((buffer (zr-erc-views view))
+                     (window (get-buffer-window buffer)))
+                (should (eq (selected-window) origin))
+                (should (eq (current-buffer) source))
+                (should (= (point) position))
+                (with-current-buffer buffer
+                  (should (= (point) (point-max)))
+                  (should (= (window-point window) (point-max)))
+                  (should (= (window-end window t) (point-max)))
+                  (should (> (window-start window) (point-min)))
+                  ;; Reopening or switching a view starts at its latest message.
+                  (set-window-point window (point-min))
+                  (set-window-start window (point-min) t))))
+            (let* ((buffer (zr-erc-views))
+                   (window (get-buffer-window buffer)))
+              (zr-erc-views-test--insert "bot" "me: latest")
+              (zr-erc-views-test--await-update)
+              (should (eq (selected-window) origin))
+              (should (eq (current-buffer) source))
+              (should (= (point) position))
+              (with-current-buffer buffer
+                (should (= (window-point window) (point-max)))
+                (should (= (window-end window t) (point-max)))))))))))
+
 (ert-deftest zr-erc-views-arrivals-preserve-history-in-each-window ()
   (save-window-excursion
     (zr-erc-views-test--with-module
@@ -1212,7 +1248,7 @@
                 (dotimes (i 35)
                   (zr-erc-views-test--insert "bot" (format "me: initial %d" i)))
                 (zr-erc-views-test--open 'mentions)
-                (goto-char (point-max))
+                (should (= (point) (point-max)))
                 (with-current-buffer source (zr-erc-views-test--insert "bot" "me: latest"))
                 (save-excursion (zr-erc-views-test--await-update))
                 (should (= (point) (point-max)))
