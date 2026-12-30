@@ -11,6 +11,7 @@
 ;; views.  Notifications, like Ement's default log, include incoming
 ;; messages in open conversations; this is independent of desktop alerts.
 ;; Source conversations with zr-display enabled also format these views.
+;; Native ERC and zr-link buttons retain their original callback targets.
 ;; Both displays wrap visually to their own window widths.
 ;; The ordinary buffer keeps an input draft.  Sending from a message uses
 ;; its conversation; otherwise confirm the latest visible message's target.
@@ -104,6 +105,8 @@ rule selectors, or the source text."
 (defvar-local zr-erc-views--speedbar-settings nil)
 (defvar-local zr-erc-views--input-marker nil)
 (defvar zr-erc-views-history-map)
+(defvar zr-erc-views-link-map)
+(defvar zr-erc-views-speedbar-link-map)
 
 (cl-defstruct (zr-erc-views--message (:constructor zr-erc-views--make-message))
   context body time marker process id mention notification)
@@ -194,6 +197,23 @@ rule selectors, or the source text."
               (remove-text-properties marker (1+ marker) '(zr-erc-views-id nil)))))))
     (set-marker marker nil)))
 
+(defun zr-erc-views--capture-buttons ()
+  "Capture ERC callbacks after native and zr-link buttonization."
+  (let ((position (point-min)) buttons)
+    (while (< position (point-max))
+      (let* ((end (min (next-single-property-change position 'erc-callback nil (point-max))
+                       (next-single-property-change position 'erc-data nil (point-max))))
+             (callback (get-text-property position 'erc-callback))
+             (item (get-text-property position 'zr-erc-link-item)))
+        (when callback
+          (push (list :begin (- position (point-min)) :end (- end (point-min))
+                      :callback callback :data (get-text-property position 'erc-data)
+                      :item item :label (buffer-substring-no-properties position end)
+                      :tagged (plist-get (plist-get item :rule) :url-tag))
+                buttons))
+        (setq position end)))
+    (nreverse buttons)))
+
 (defun zr-erc-views--remember (&optional outgoing)
   "Collect the narrowed inserted conversation message.
 OUTGOING means the local send hook is calling us."
@@ -209,7 +229,12 @@ OUTGOING means the local send hook is calling us."
                (parsed (unless outgoing erc-message-parsed))
                (command (and parsed (erc-response.command parsed))))
           (when (or outgoing (member command '("PRIVMSG" "NOTICE")))
-            (let* ((rendered (buffer-substring-no-properties (point-min) (point-max)))
+            (let* ((buttons (zr-erc-views--capture-buttons))
+                   (tag (cl-find-if (lambda (button) (plist-get button :tagged)) buttons))
+                   (content-end (if tag (+ (point-min) (1- (plist-get tag :begin)))
+                                  (1- (point-max))))
+                   (rendered (concat (buffer-substring-no-properties (point-min) content-end)
+                                     "\n"))
                    (context (zr-erc-context parsed rendered))
                    (sender (if outgoing (erc-current-nick)
                              (plist-get context :sender)))
@@ -221,7 +246,7 @@ OUTGOING means the local send hook is calling us."
                         (let ((erc--ctcp-action-speaker-in-prefix-p t))
                           (funcall prefix)))
                       (point)))
-                   (body-end (1- (point-max)))
+                   (body-end content-end)
                    (body-end
                     (if (and (> body-end body-start)
                              (eq (get-text-property (1- body-end) 'field) 'erc-timestamp))
@@ -232,6 +257,7 @@ OUTGOING means the local send hook is calling us."
                    (context (append (list :sender sender :body body :own own
                                           :rendered-body rendered-body
                                           :rendered-body-start (- body-start (point-min))
+                                          :buttons buttons
                                           :action (erc--check-msg-prop 'erc--ctcp 'ACTION)
                                           :target (erc-target)
                                           :private (erc-query-buffer-p)
@@ -295,7 +321,7 @@ OUTGOING means the local send hook is calling us."
   "Interpret BODY's IRC styles for a buffer without font locking."
   (save-match-data
     (let* ((erc-beep-p nil)
-           (text (erc-controls-interpret body))
+           (text (erc-controls-interpret (copy-sequence body)))
            (position 0))
       (while (< position (length text))
         (let ((end (next-single-property-change position 'font-lock-face text
@@ -305,16 +331,58 @@ OUTGOING means the local send hook is calling us."
           (setq position end)))
       text)))
 
+(defun zr-erc-views--link-body (body message)
+  "Attach captured callbacks to BODY without changing their action targets."
+  (let* ((context (zr-erc-views--message-context message))
+         (offset (plist-get context :rendered-body-start))
+         (rendered (plist-get context :rendered-body))
+         (origin (list :buffer (marker-buffer (zr-erc-views--message-marker message))
+                       :marker (zr-erc-views--message-marker message)
+                       :process (zr-erc-views--message-process message)
+                       :target (plist-get context :target)))
+         tags)
+    (dolist (button (plist-get context :buttons))
+      (let* ((item (plist-get button :item))
+             (origin (plist-put (copy-sequence origin) :command
+                                (eq (plist-get item :type) 'command)))
+             (item (and item (plist-put (copy-sequence item) :origin origin)))
+             (link (list :callback (plist-get button :callback)
+                         :data (if item (list item) (plist-get button :data))
+                         :item item :origin origin)))
+        (if (plist-get button :tagged)
+            (push (propertize (plist-get button :label) 'zr-erc-views-link link) tags)
+          (when (<= offset (plist-get button :begin) (plist-get button :end)
+                    (+ offset (length rendered)))
+            (when-let* ((range (zr-erc-map-text-range
+                               rendered (- (plist-get button :begin) offset)
+                               (- (plist-get button :end) offset) body)))
+              (put-text-property (car range) (cdr range) 'zr-erc-views-link link body))))))
+    (cons body (nreverse tags))))
+
+(defun zr-erc-views--truncate-body (body)
+  "Limit BODY's display and deactivate any link cut by the limit."
+  (if (and zr-erc-views-message-max-length
+           (> (length body) zr-erc-views-message-max-length))
+      (if (zerop zr-erc-views-message-max-length) ""
+        (let* ((end (1- zr-erc-views-message-max-length))
+               (prefix (substring body 0 end))
+               (link (and (> end 0) (get-text-property (1- end) 'zr-erc-views-link body))))
+          (when (and link (eq link (get-text-property end 'zr-erc-views-link body)))
+            (remove-text-properties
+             (previous-single-property-change end 'zr-erc-views-link prefix 0)
+             end '(zr-erc-views-link nil) prefix))
+          (concat prefix "…")))
+    body))
+
 (defun zr-erc-views--label (message)
   "Format MESSAGE identically for the two displays."
   (let* ((context (zr-erc-views--message-context message))
          (body (zr-erc-views--message-body message))
-         (body (cond ((and (string-prefix-p "\1ACTION " body)
-                           (string-suffix-p "\1" body))
-                      (concat "* " (substring body 8 -1)))
-                     ((plist-get context :action) (concat "* " body))
-                     (t body)))
-         (body (zr-erc-views--body body))
+         (envelope (and (string-prefix-p "\1ACTION " body) (string-suffix-p "\1" body)))
+         (action (or envelope (plist-get context :action)))
+         (body (if envelope (substring body 8 -1) body))
+         (linked (zr-erc-views--link-body (zr-erc-views--body body) message))
+         (body (car linked))
          (nick (plist-get context :sender))
          (source (marker-buffer (zr-erc-views--message-marker message)))
          (formatted (when (buffer-live-p source)
@@ -324,11 +392,9 @@ OUTGOING means the local send hook is calling us."
                            'zr-erc-views-format-functions nick body context)))))
          (nick (if formatted (car formatted) nick))
          (body (if formatted (cadr formatted) body))
-         (body (if (and zr-erc-views-message-max-length
-                        (> (length body) zr-erc-views-message-max-length))
-                   (if (zerop zr-erc-views-message-max-length) ""
-                     (concat (substring body 0 (1- zr-erc-views-message-max-length)) "…"))
-                 body)))
+         (body (if action (concat "* " body) body))
+         (body (if (cdr linked) (concat body " " (string-join (cdr linked) " ")) body))
+         (body (zr-erc-views--truncate-body body)))
     (concat
      (propertize
       (format "%s %s %s <%s>"
@@ -364,6 +430,34 @@ OUTGOING means the local send hook is calling us."
 (defun zr-erc-views--speedbar-button (_text message _depth)
   "Visit MESSAGE from a Speedbar button."
   (zr-erc-views--visit message))
+
+(defun zr-erc-views--link-action (button)
+  "Activate BUTTON's callback in its original ERC conversation."
+  (save-excursion
+    (goto-char (button-start button))
+    (zr-erc-button-press)))
+
+(defun zr-erc-views--speedbar-link (_text _token _depth)
+  "Activate the clicked Speedbar link's original callback."
+  (zr-erc-button-press))
+
+(defun zr-erc-views--buttonize-links (speedbar)
+  "Make captured link annotations into buttons for the current frontend."
+  (let ((position (point-min)))
+    (while (< position (point-max))
+      (let ((end (next-single-property-change position 'zr-erc-views-link nil (point-max)))
+            (link (get-text-property position 'zr-erc-views-link)))
+        (when link
+          (make-text-button position end 'action #'zr-erc-views--link-action
+                            'face 'link 'follow-link t
+                            'keymap (if speedbar zr-erc-views-speedbar-link-map zr-erc-views-link-map)
+                            'erc-callback (plist-get link :callback)
+                            'erc-data (plist-get link :data)
+                            'zr-erc-link-item (plist-get link :item)
+                            'zr-erc-button-source (plist-get link :origin))
+          (when speedbar
+            (put-text-property position end 'speedbar-function #'zr-erc-views--speedbar-link)))
+        (setq position end)))))
 
 (defun zr-erc-views--message-at-point ()
   "Return the message at point in history, ignoring properties in a draft."
@@ -523,22 +617,21 @@ server/channel first.  Cancelled or failed sends retain the draft."
   "Return the selected ERC Speedbar view, or nil."
   (car (rassoc speedbar-initial-expansion-list-name zr-erc-views--displays)))
 
-(defun zr-erc-views--insert (view speedbar)
-  "Insert VIEW's messages, using Speedbar buttons when SPEEDBAR is non-nil."
+(defun zr-erc-views--insert (view speedbar messages)
+  "Insert MESSAGES for VIEW, using Speedbar buttons when SPEEDBAR is non-nil."
   (insert (format "%s%s\n\nn/p next/previous line\nm mentions  N notifications  r rules  i input\n\n"
                   (cdr (assq view zr-erc-views--displays))
                   (if erc-zr-views-mode "" " (collection disabled)")))
-  (let ((messages (zr-erc-views--selected view)))
-    (unless messages (insert "No messages.\n"))
-    (dolist (message messages)
-      (let ((start (point)) (label (zr-erc-views--label message)))
-        (if speedbar
-            (speedbar-insert-button label t 'highlight
-                                    #'zr-erc-views--speedbar-button message)
-          (insert-text-button label 'type 'zr-erc-views-message
-                              'zr-erc-views-message message)
-          (insert "\n"))
-        (put-text-property start (point) 'zr-erc-views-message message)))))
+  (unless messages (insert "No messages.\n"))
+  (dolist (message messages)
+    (let ((start (point)) (label (zr-erc-views--label message)))
+      (if speedbar
+          (speedbar-insert-button label t 'highlight
+                                  #'zr-erc-views--speedbar-button message)
+        (insert-text-button label 'type 'zr-erc-views-message
+                            'zr-erc-views-message message)
+        (insert "\n"))
+      (put-text-property start (point) 'zr-erc-views-message message))))
 
 (defun zr-erc-views--anchor (position)
   "Save POSITION relative to its message, or as an absolute fallback."
@@ -568,31 +661,91 @@ server/channel first.  Cancelled or failed sends retain the draft."
                                                nil (point-max))))
         (min position (point-max)))))))
 
+(defun zr-erc-views--replace-contents (contents speedbar messages)
+  "Update text and properties from CONTENTS without invalidating markers.
+MESSAGES are the selected records.  In SPEEDBAR, append new messages
+with markers following the insertion."
+  (let ((selected (make-hash-table :test #'eq)) last-message append-from)
+    (dolist (message messages) (puthash message t selected))
+    ;; Remove expired records by identity before comparing text.  Otherwise
+    ;; identical previews can align to a different message after pruning.
+    (let ((position (if speedbar (point-max)
+                      (or (and (markerp zr-erc-views--input-marker)
+                               (marker-position zr-erc-views--input-marker))
+                          (point-max)))))
+      (while (> position (point-min))
+        (let ((message (get-text-property (1- position) 'zr-erc-views-message))
+              (start (previous-single-property-change
+                      position 'zr-erc-views-message nil (point-min))))
+          (when message
+            (if (gethash message selected)
+                (unless last-message (setq last-message message))
+              (delete-region start position)))
+          (setq position start))))
+    (when speedbar
+      (with-current-buffer contents
+        (setq append-from
+              (if-let* ((start (and last-message
+                                   (text-property-any (point-min) (point-max)
+                                                      'zr-erc-views-message last-message))))
+                  (next-single-property-change start 'zr-erc-views-message nil (point-max))
+                (or (text-property-not-all (point-min) (point-max) 'zr-erc-views-message nil)
+                    (point-max))))))
+    ;; Erasing also invalidates markers held by an outer save-excursion.
+    (replace-region-contents
+     (point-min) (point-max)
+     (with-current-buffer contents
+       (vector contents (point-min) (or append-from (point-max)))))
+    (when append-from
+      (goto-char (point-max))
+      (insert-before-markers
+       (with-current-buffer contents (buffer-substring append-from (point-max)))))
+    ;; Matching text keeps its old properties; refresh callbacks and faces too.
+    (let ((position (point-min)))
+      (while (< position (point-max))
+        (let ((end (next-property-change position contents (point-max))))
+          (set-text-properties position end (text-properties-at position contents))
+          (setq position end))))))
+
 (defun zr-erc-views--render (view &optional speedbar)
   "Replace the current buffer with VIEW, preserving the reader's position.
 SPEEDBAR selects Speedbar's button protocol.  Readers at the end follow
 new messages; readers elsewhere keep their message and window position."
   (let* ((inhibit-read-only t)
+         (buffer (current-buffer))
+         (messages (zr-erc-views--selected view))
+         (max-length zr-erc-views-message-max-length)
          (draft (and (not speedbar) (markerp zr-erc-views--input-marker)
                      (eq (marker-buffer zr-erc-views--input-marker) (current-buffer))
                      (buffer-substring zr-erc-views--input-marker (point-max))))
          (anchor (zr-erc-views--anchor (point)))
          (windows (mapcar (lambda (w) (list w (zr-erc-views--anchor (window-start w))
                                            (zr-erc-views--anchor (window-point w))))
-                          (get-buffer-window-list (current-buffer) nil t))))
-    (erase-buffer)
-    (zr-erc-views--insert view speedbar)
-    (unless speedbar
-      (add-text-properties (point-min) (point)
-                           `(read-only t keymap ,zr-erc-views-history-map
-                                       rear-nonsticky t front-sticky (read-only keymap)))
-      (let ((latest (car (last (zr-erc-views--selected view)))))
-        (insert (propertize (format "ERC [%s]> "
-                                    (if latest (zr-erc-views--destination latest) "no messages"))
-                            'read-only t 'rear-nonsticky t 'front-sticky '(read-only))))
-      (when (markerp zr-erc-views--input-marker) (set-marker zr-erc-views--input-marker nil))
-      (setq zr-erc-views--input-marker (copy-marker (point)))
-      (insert (or draft "")))
+                          (get-buffer-window-list (current-buffer) nil t)))
+         input-position)
+    (with-temp-buffer
+      (setq-local zr-erc-views-message-max-length max-length)
+      (zr-erc-views--insert view speedbar messages)
+      (unless speedbar
+        (add-text-properties (point-min) (point)
+                             `(read-only t keymap ,zr-erc-views-history-map
+                                         rear-nonsticky t front-sticky (read-only keymap)))
+        (let ((latest (car (last messages))))
+          (insert (propertize (format "ERC [%s]> "
+                                      (if latest (zr-erc-views--destination latest) "no messages"))
+                              'read-only t 'rear-nonsticky t 'front-sticky '(read-only))))
+        (setq input-position (point))
+        (insert (or draft "")))
+      (save-restriction
+        (unless speedbar (narrow-to-region (point-min) input-position))
+        (zr-erc-views--buttonize-links speedbar))
+      (let ((contents (current-buffer)))
+        (with-current-buffer buffer
+          (zr-erc-views--replace-contents contents speedbar messages)
+          (unless speedbar
+            (when (markerp zr-erc-views--input-marker)
+              (set-marker zr-erc-views--input-marker nil))
+            (setq zr-erc-views--input-marker (copy-marker input-position))))))
     (goto-char (zr-erc-views--restore anchor))
     (dolist (entry windows)
       (pcase-let ((`(,window ,start ,position) entry))
@@ -642,6 +795,18 @@ RET in input or C-c C-c sends; M-RET on a message replies."
                                                (keymap-parent map)))
     map))
 
+(defvar zr-erc-views-link-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map (make-composed-keymap button-map zr-erc-views-history-map))
+    (keymap-set map "RET" #'zr-erc-button-press)
+    map))
+
+(defvar zr-erc-views-speedbar-link-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map (make-composed-keymap button-map zr-erc-views-speedbar-key-map))
+    (keymap-set map "RET" #'zr-erc-button-press)
+    map))
+
 (defvar zr-erc-views-speedbar-menu-items
   '(["Mentions" zr-erc-views-mentions t]
     ["Notifications" zr-erc-views-notifications t]
@@ -654,7 +819,8 @@ RET in input or C-c C-c sends; M-RET on a message replies."
 (defun zr-erc-views--speedbar-buttons (_directory _depth)
   "Insert the selected ERC stream as a Speedbar expansion list."
   (when-let* ((view (zr-erc-views--speedbar-view)))
-    (zr-erc-views--insert view t)))
+    (zr-erc-views--insert view t (zr-erc-views--selected view))
+    (zr-erc-views--buttonize-links t)))
 
 (defun zr-erc-views--speedbar-sync ()
   "Keep ERC streams visible even with native mode-specific Speedbar support."
@@ -763,7 +929,7 @@ Disabling removes hooks and releases the shared history and markers."
    (add-hook 'erc-mode-hook #'zr-erc-views--setup)
    (add-hook 'erc--server-post-connect-hook #'zr-erc-views--negotiate)
    (erc-buffer-do #'zr-erc-views--setup)
-   (add-hook 'erc-insert-post-hook #'zr-erc-views--remember 90)
+   (add-hook 'erc-insert-post-hook #'zr-erc-views--remember 100)
    (add-hook 'erc-send-post-hook #'zr-erc-views--sent 90)
    (add-hook 'zr-erc-display-refresh-hook #'zr-erc-views-refresh)
    (add-hook 'zr-erc-context-action-functions #'zr-erc-views--context-action 90)

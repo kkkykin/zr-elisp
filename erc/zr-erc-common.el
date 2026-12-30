@@ -13,6 +13,73 @@
 
 (defvar erc-message-parsed nil)
 
+(declare-function erc-button-press-button "erc-button" (&rest ignore))
+(declare-function speedbar-select-attached-frame "speedbar" ())
+
+(defun zr-erc-call-in-button-source (origin function &rest arguments)
+  "Call FUNCTION with ARGUMENTS in a preview button's ORIGIN.
+ORIGIN describes :buffer, :marker, :process, :target and :command.
+Command buttons require their original connection and conversation;
+other buttons can still work in a disconnected source buffer."
+  (let ((buffer (plist-get origin :buffer)))
+    (unless (buffer-live-p buffer)
+      (user-error "The original ERC button buffer is no longer available"))
+    (with-current-buffer buffer
+      (when (and (plist-get origin :command)
+                 (not (and (erc-server-process-alive)
+                           (eq erc-server-process (plist-get origin :process))
+                           (equal (erc-default-target) (plist-get origin :target)))))
+        (user-error "The original ERC button connection or conversation changed"))
+      (save-excursion
+        (save-restriction
+          (widen)
+          (when-let* ((marker (plist-get origin :marker))
+                      ((eq (marker-buffer marker) buffer)))
+            (goto-char marker))
+          (apply function arguments))))))
+
+(defun zr-erc-button-press ()
+  "Activate the ERC button at point, respecting its saved source context."
+  (interactive)
+  (if-let* ((origin (get-text-property (point) 'zr-erc-button-source)))
+      (let ((callback (get-text-property (point) 'erc-callback))
+            (data (get-text-property (point) 'erc-data)))
+        (when (and (derived-mode-p 'speedbar-mode) (bound-and-true-p speedbar-frame))
+          (speedbar-select-attached-frame))
+        (apply #'zr-erc-call-in-button-source origin callback data))
+    (erc-button-press-button)))
+
+(defun zr-erc-map-text-range (source begin end target)
+  "Map SOURCE's BEGIN..END to TARGET when their complete texts correspond.
+Allow filling to change whitespace runs, including trailing whitespace.
+Reject ambiguous boundaries within whitespace and never search for a
+matching fragment independently of the whole text."
+  (save-match-data
+    (cond
+     ((equal source target) (cons begin end))
+     ((not (cl-some (lambda (position)
+                     (and (< 0 position (length source))
+                          (string-match-p "\\`[ \t\n]+\\'"
+                                          (substring source (1- position) (1+ position)))))
+                   (list begin end)))
+      (let* ((quote-text
+              (lambda (text)
+                (let ((position 0) parts)
+                  (while (string-match "[ \t\n]+" text position)
+                    (push (regexp-quote (substring text position (match-beginning 0))) parts)
+                    (push "[ \t\n]+" parts)
+                    (setq position (match-end 0)))
+                  (apply #'concat (nreverse
+                                   (cons (regexp-quote (substring text position)) parts))))))
+             (tail (progn (string-match "[ \t\n]*\\'" source) (match-beginning 0)))
+             (case-fold-search nil)
+             (regexp (concat "\\`" (funcall quote-text (substring source 0 begin))
+                             "\\(" (funcall quote-text (substring source begin end)) "\\)"
+                             (funcall quote-text (substring source end (max end tail)))
+                             (if (<= end tail) "[ \t\n]*" "") "\\'")))
+        (when (string-match regexp target)
+          (cons (match-beginning 1) (match-end 1))))))))
+
 (defcustom zr-erc-context-action-functions nil
   "Context-sensitive ERC actions to try at point.
 Each function is called without arguments in the current buffer and

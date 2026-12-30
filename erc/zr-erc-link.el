@@ -6,6 +6,7 @@
 ;; `zr-erc-link-rules' dispatches files, ERC commands and Org
 ;; links.  Files open in separate buffers; see README.md for configuration.
 ;; Ordinary URLs use ERC's native buttons.
+;; Aggregate zr-views buttons activate and fetch in their original context.
 ;;; Code:
 (require 'zr-erc-common)
 (require 'erc-button)
@@ -287,6 +288,13 @@ Return its possibly renamed path.  Leave non-images unchanged."
       (error (zr-erc-link--fail job (error-message-string err))))))
 
 (defun zr-erc-link--fetch (item &optional destination overwrite callback)
+  "Fetch ITEM using its original ERC context when it is a view button."
+  (if-let* ((origin (plist-get item :origin)))
+      (zr-erc-call-in-button-source origin #'zr-erc-link--fetch-1
+                                   item destination overwrite callback)
+    (zr-erc-link--fetch-1 item destination overwrite callback)))
+
+(defun zr-erc-link--fetch-1 (item &optional destination overwrite callback)
   "Fetch ITEM to open, save to DESTINATION, or pass to CALLBACK.
 CALLBACK receives the downloaded file and ITEM, or nil and ITEM on failure."
   (zr-erc-link--check-age item)
@@ -354,18 +362,29 @@ CALLBACK receives the downloaded file and ITEM, or nil and ITEM on failure."
          (message "ERC files: %s" (error-message-string err))
          (funcall finish nil item))))))
 
+(defun zr-erc-link--allowed-button-p (position)
+  "Return non-nil if POSITION's callback is allowed in its source context.
+An explicit buffer-local override in the view takes precedence."
+  (let ((callback (get-text-property position 'erc-callback))
+        (origin (get-text-property position 'zr-erc-button-source)))
+    (if (and origin (not (local-variable-p 'zr-erc-link-open-callbacks)))
+        (when-let* ((source (plist-get origin :buffer)) ((buffer-live-p source)))
+          (with-current-buffer source (memq callback zr-erc-link-open-callbacks)))
+      (memq callback zr-erc-link-open-callbacks))))
+
 (defun zr-erc-link--previous-button-position ()
   "Return the nearest position at or before point with an allowed callback."
   (if (and (< (point) (point-max))
-           (when-let* ((callback (get-text-property (point) 'erc-callback)))
-             (memq callback zr-erc-link-open-callbacks)))
+           (zr-erc-link--allowed-button-p (point)))
       (point)
-    (when-let* ((match (save-excursion
-                        (text-property-search-backward
-                         'erc-callback zr-erc-link-open-callbacks
-                         (lambda (callbacks callback)
-                           (and callback (memq callback callbacks)))))))
-      (1- (prop-match-end match)))))
+    (save-excursion
+      (let (match found)
+        (while (and (not found)
+                    (setq match (text-property-search-backward
+                                 'erc-callback nil (lambda (_ callback) callback))))
+          (let ((position (1- (prop-match-end match))))
+            (when (zr-erc-link--allowed-button-p position) (setq found position))))
+        found))))
 
 ;;;###autoload
 (defun zr-erc-link-open (&optional beg end)
@@ -373,6 +392,7 @@ CALLBACK receives the downloaded file and ITEM, or nil and ITEM on failure."
 File links open asynchronously in separate buffers.  Command and Org
 links use their configured actions; native URLs use their ERC callbacks.
 `zr-erc-link-open-callbacks' controls which callbacks are eligible.
+View buttons inherit source-local permissions unless overridden in the view.
 With an active region, fetch all file links overlapping it.  A prefix
 argument uses the selected window's visible range instead of the region.
 From Lisp, BEG and END specify that range; END is exclusive.  Range opens
@@ -388,7 +408,7 @@ share a temporary directory, so Image mode's n/p can browse its images."
       (unless position (user-error "No link at or before point"))
       (save-excursion
         (goto-char position)
-        (erc-button-press-button)))))
+        (zr-erc-button-press)))))
 
 ;;;###autoload
 (defun zr-erc-link-download (destination &optional overwrite)
@@ -418,7 +438,7 @@ Existing files require explicit OVERWRITE permission."
   (with-current-buffer (if (markerp button) (marker-buffer button) (current-buffer))
     (save-excursion
       (goto-char (button-start button))
-      (erc-button-press-button))))
+      (zr-erc-button-press))))
 
 (defun zr-erc-link--file-callback (item)
   "Fetch ITEM's file in the current ERC buffer."

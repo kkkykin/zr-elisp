@@ -117,8 +117,8 @@ press `g` to update retained previews.
 
 In the message area, `n`/`p` move down/up, `m` selects mentions, `N`
 notifications and `r` rules. Speedbar retains its native `n`/`p` movement
-commands. `g` refreshes after changing rules. `RET` or clicking a message
-visits its original ERC text. If ERC has truncated
+commands. `g` refreshes after changing rules. `RET` or clicking message text
+outside a link visits its original ERC text. If ERC has truncated
 the original or its buffer has been killed, navigation reports that the
 original is unavailable. Messages show their time, network/server,
 channel, sender and body, retaining explicit newlines and IRC text styles.
@@ -150,6 +150,9 @@ Sending uses the source ERC buffer's native input processing and enabled
 modules. Its own pending draft is restored afterward. Successful sends
 clear the view draft; cancellation, rejected input, or failures retain it.
 Refreshes and mode switches also retain the draft and editing position.
+Incoming messages keep readers on the same retained message and preserve
+each window's reading position; readers at the input or Speedbar's end
+follow the latest messages.
 Closed or changed source connections/targets are rejected rather than
 falling back to a newer message.
 
@@ -171,6 +174,22 @@ existing views; enabling or disabling the source display mode also refreshes
 them. `g` in a view applies the current source settings. The two libraries
 can be loaded independently and enabled in either order. Formatting runs in
 the live source conversation through `zr-erc-views-format-functions`.
+
+The views retain native ERC URL buttons and `zr-link` actions from source
+messages. Enable `erc-button-mode` for native URLs and `erc-zr-link-mode`
+for file, ERC command, Org and tag-derived links before messages arrive.
+`RET` or mouse-2 on a link activates it; Speedbar mouse clicks do the same.
+Display replacements can change a link's label while keeping its original
+target. A link cut by the preview length limit is not made into a link button.
+
+`M-x zr-erc-link-open` works in both frontends with its usual behavior:
+activate the link at point or the nearest allowed one before point; with
+a region or prefix argument, fetch file links in that range. Actions and
+file requests use each button's original ERC buffer and captured rule
+settings. Command links require their original connection and channel.
+The source's current `zr-erc-link-open-callbacks` controls single-link
+opening, unless explicitly overridden with a buffer-local value in the view.
+Receiving or refreshing messages never opens or fetches their links.
 
 `M-x zr-erc-views` and `M-x zr-erc-views-speedbar` enable collection if
 needed. A prefix argument prompts for the initial view. Speedbar also
