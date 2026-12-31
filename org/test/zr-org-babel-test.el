@@ -75,6 +75,50 @@
       (should (= (zr-org-babel-execute-named "caller") 7))
       (should-error (zr-org-babel-execute-named "missing") :type 'user-error))))
 
+(defun zr-org-babel-test--check-preview (text name expected)
+  "Check that expanding NAME in TEXT displays EXPECTED without editing TEXT."
+  (save-window-excursion
+    (zr-test-with-org-buffer text
+      (switch-to-buffer (current-buffer))
+      (goto-char (cdr (assoc name (zr-org-babel-blocks))))
+      (set-buffer-modified-p nil)
+      (let ((source (current-buffer))
+            (origin (point))
+            (org-src-window-setup 'current-window))
+        (unwind-protect
+            (progn
+              (call-interactively #'zr-org-babel-expand)
+              (with-current-buffer source
+                (should (= (point) origin))
+                (should (equal (buffer-string) text))
+                (should-not (buffer-modified-p)))
+              (with-current-buffer (window-buffer)
+                (should (org-src-edit-buffer-p))
+                (should buffer-read-only)
+                (should (string-prefix-p "*Org-Babel Preview " (buffer-name)))
+                (should (equal (buffer-string) expected))
+                (org-edit-src-abort)))
+          (with-current-buffer (window-buffer)
+            (when (org-src-edit-buffer-p)
+              (org-edit-src-abort))))))))
+
+(ert-deftest zr-org-babel-test-expand-displays-preview-in-all-compilation-modes ()
+  "Expansion must display a preview even when the command is native compiled."
+  (dolist (compiler '(identity byte-compile native-compile))
+    (when (or (not (eq compiler 'native-compile))
+              (and (fboundp 'native-comp-available-p) (native-comp-available-p)))
+      (when (eq compiler 'native-compile) (require 'comp))
+      (cl-letf (((symbol-function 'zr-org-babel-expand)
+                 (funcall compiler (symbol-function 'zr-org-babel-expand))))
+        (zr-org-babel-test--check-preview
+         "#+name: default-config\n#+begin_src json :tangle no\n{\n  \"enable\": true,\n  \"servers\": []\n}\n#+end_src\n"
+         "default-config" "{\n  \"enable\": true,\n  \"servers\": []\n}")))))
+
+(ert-deftest zr-org-babel-test-expand-call-resolves-arguments-and-noweb ()
+  (zr-org-babel-test--check-preview
+   "#+name: source\n#+begin_src emacs-lisp :var x=3 :noweb yes\n<<fragment>>\n#+end_src\n#+name: fragment\n#+begin_src emacs-lisp\n(+ x 2)\n#+end_src\n#+name: caller\n#+call: source(x=5)\n"
+   "caller" "(let ((x '5))\n(+ x 2)\n)"))
+
 (ert-deftest zr-org-babel-test-display-result-refreshes-only-result-link ()
   "Refresh the result preview without moving point or touching nearby links."
   (let* (seen

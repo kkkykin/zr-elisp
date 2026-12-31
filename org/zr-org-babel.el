@@ -116,7 +116,11 @@ Negative ARGUMENT searches backward; C-u searches from the buffer start."
       (when-let* ((name (org-element-property :call element)))
         (org-babel-goto-named-src-block name))
       (setf (nth 2 info) (org-babel-process-params (nth 2 info)))
-      (funcall-interactively #'org-babel-expand-src-block nil info))))
+      ;; Native compilation can lose the interactive call frame that Org uses
+      ;; to decide whether to display a preview.  Display it explicitly.
+      (org-edit-src-code
+       (org-babel-expand-src-block nil info)
+       (format "*Org-Babel Preview %s[ %s ]*" (buffer-name) (car info))))))
 
 (defun zr-org-babel-display-result (&optional rerun)
   "Display inline image results of the current block, optionally RERUN it."
