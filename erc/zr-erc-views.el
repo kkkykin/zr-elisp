@@ -6,7 +6,7 @@
 ;;; Commentary:
 
 ;; Enable `erc-zr-views-mode' to collect conversation messages.  Use
-;; `zr-erc-views' to show mentions, notifications and rules in a side window,
+;; `zr-erc-views' to toggle mentions, notifications and rules in a side window,
 ;; a separate frame or an ordinary buffer window.
 ;; Notifications, like Ement's default log, include incoming
 ;; messages in open conversations; this is independent of desktop alerts.
@@ -946,10 +946,15 @@ headers.  Use m, N and r to switch streams, g to refresh and q to quit."
    buffer
    (pcase zr-erc-views-display
      ('side-window
+      ;; Retain the protection when `window-toggle-side-windows' restores it.
+      (dolist (parameter '(no-other-window no-delete-other-windows))
+        (add-to-list 'window-persistent-parameters (cons parameter t)))
       `((display-buffer-in-side-window)
         (side . ,zr-erc-views-side) (slot . 0)
         (window-width . ,zr-erc-views-width)
-        (window-height . ,zr-erc-views-height)))
+        (window-height . ,zr-erc-views-height)
+        (window-parameters . ((no-other-window . t)
+                              (no-delete-other-windows . t)))))
      ('frame
       (let* ((predicate (lambda (frame) (frame-parameter frame 'zr-erc-views)))
              (frame (cl-find-if predicate (frame-list))))
@@ -966,30 +971,42 @@ headers.  Use m, N and r to switch streams, g to refresh and q to quit."
 
 ;;;###autoload
 (defun zr-erc-views (&optional view)
-  "Show VIEW's message stream, enabling collection if needed.
-VIEW defaults to `zr-erc-views-default-view'.  With a prefix argument,
-prompt for it.  `zr-erc-views-display' chooses a side window (on the
-right by default), a separate frame or an ordinary buffer window.
-Preserve the selected window.  Start at the latest messages; arrivals
-follow the bottom until you move up to read older messages."
+  "Toggle the message view's display, enabling collection when opening.
+With no VIEW, hide a displayed view or reopen the last selected stream;
+the initial stream is `zr-erc-views-default-view'.  An explicit VIEW
+always shows that stream.  With a prefix argument, prompt for VIEW.
+`zr-erc-views-display' chooses a side window (on the right by default),
+a separate frame or an ordinary buffer window.  Side windows survive
+\\[delete-other-windows] and are skipped by \\[other-window].
+Preserve the selected window.  Opening starts at the latest messages;
+arrivals follow the bottom until you move up to read older messages.
+Hiding keeps the buffer and message collection.  Return the view buffer."
   (interactive (list (when current-prefix-arg
                        (intern (completing-read "ERC view: "
                                                 '("mentions" "notifications" "rules")
                                                 nil t nil nil
                                                 (symbol-name zr-erc-views-default-view))))))
-  (setq view (or view zr-erc-views-default-view))
-  (unless (assq view zr-erc-views--view-names) (user-error "Unknown ERC view: %s" view))
-  (unless erc-zr-views-mode (erc-zr-views-mode 1))
-  (setq zr-erc-views--buffer (get-buffer-create "*ERC Views*"))
-  (with-current-buffer zr-erc-views--buffer
-    (unless (derived-mode-p 'zr-erc-views-mode) (zr-erc-views-mode))
-    (zr-erc-views--render view))
-  (save-selected-window
-    (zr-erc-views--display zr-erc-views--buffer)
+  (if (and (null view) (buffer-live-p zr-erc-views--buffer)
+           (get-buffer-window zr-erc-views--buffer t))
+      (let ((window (selected-window)))
+        (quit-windows-on zr-erc-views--buffer)
+        (when (window-live-p window) (select-window window)))
+    (setq view (or view
+                   (and (buffer-live-p zr-erc-views--buffer)
+                        (buffer-local-value 'zr-erc-views--view zr-erc-views--buffer))
+                   zr-erc-views-default-view))
+    (unless (assq view zr-erc-views--view-names) (user-error "Unknown ERC view: %s" view))
+    (unless erc-zr-views-mode (erc-zr-views-mode 1))
+    (setq zr-erc-views--buffer (get-buffer-create "*ERC Views*"))
     (with-current-buffer zr-erc-views--buffer
-      (goto-char (point-max))
-      (dolist (window (get-buffer-window-list (current-buffer) nil t))
-        (zr-erc-views--scroll-to-end window))))
+      (unless (derived-mode-p 'zr-erc-views-mode) (zr-erc-views-mode))
+      (zr-erc-views--render view))
+    (save-selected-window
+      (zr-erc-views--display zr-erc-views--buffer)
+      (with-current-buffer zr-erc-views--buffer
+        (goto-char (point-max))
+        (dolist (window (get-buffer-window-list (current-buffer) nil t))
+          (zr-erc-views--scroll-to-end window)))))
   zr-erc-views--buffer)
 
 ;;;###autoload (autoload 'erc-zr-views-mode "zr-erc-views" nil t)

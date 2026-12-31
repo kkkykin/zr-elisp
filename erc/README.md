@@ -94,7 +94,7 @@ Server joins, parts and other protocol status lines are not collected.
 (erc-zr-views-mode 1)              ; Start collecting before messages arrive.
 ;; Or add zr-views to erc-modules before connecting.
 
-(zr-erc-views)                    ; Right side window, initially rules.
+(zr-erc-views)                    ; Toggle the right side window, initially rules.
 ```
 
 `zr-erc-views-default-view` selects the initial view and
@@ -221,8 +221,12 @@ The source's current `zr-erc-link-open-callbacks` controls single-link
 opening, unless explicitly overridden with a buffer-local value in the view.
 Receiving or refreshing messages never opens or fetches their links.
 
-`M-x zr-erc-views` enables collection if needed. A prefix argument
-prompts for the initial view. The buffer uses `special-mode`: `m`, `N`
+`M-x zr-erc-views` toggles the display like `speedbar`, enabling collection
+when first opened. Hiding keeps the buffer and continues collecting messages;
+reopening restores the last selected stream at its latest messages. A prefix
+argument prompts for a stream and always shows it, as do explicit view
+arguments and the `zr-erc-views-mentions`, `zr-erc-views-notifications` and
+`zr-erc-views-rules` commands. The buffer uses `special-mode`: `m`, `N`
 and `r` select mentions, notifications and rules, `g` refreshes, and `q`
 closes its window. Message headers are buttons that visit the original
 conversation; links retain their original actions.
@@ -234,6 +238,10 @@ conversation; links retain their original actions.
 | `side-window` (default) | Side window, on the right by default. |
 | `frame` | Separate frame, reused on subsequent invocations. |
 | `buffer` | Ordinary window selected by `display-buffer`. |
+
+Like a Speedbar window, the side window survives `C-x 1` and `C-x o`
+skips it. These properties also survive `window-toggle-side-windows`.
+Select the window explicitly to browse its messages or use its buttons.
 
 `zr-erc-views-side` can be `right`, `left`, `top` or `bottom`.
 `zr-erc-views-width` defaults to 40 columns for left/right side windows;
