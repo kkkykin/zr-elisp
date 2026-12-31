@@ -19,9 +19,8 @@
 
 (defmacro zr-epub-test--with-fixture (&rest body)
   (declare (indent 0) (debug t))
-  `(let ((zr-epub-7z-program (or (getenv "ZR_EPUB_TEST_7Z")
-                              (executable-find "7zz") (executable-find "7z"))))
-     (skip-unless (and zr-epub-7z-program (libxml-available-p)))
+  `(let ((zr-epub-tar-program (or (getenv "ZR_EPUB_TEST_TAR") zr-epub-tar-program)))
+     (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
      (zr-test-with-temp-directory
        (let ((nnoo-state-alist (copy-tree nnoo-state-alist))
              (nnoo-definition-alist (copy-tree nnoo-definition-alist))
@@ -87,8 +86,8 @@
         (insert zr-epub-test--png)))
     (when (file-exists-p archive) (delete-file archive))
     (with-temp-buffer
-      (should (eq 0 (call-process zr-epub-7z-program nil t nil "a" "-tzip" "-bd" "-bb0"
-                                  archive "mimetype" "META-INF" "OEBPS"))))
+      (should (eq 0 (call-process zr-epub-tar-program nil t nil "-cf" archive "--format=zip"
+                                  "--" "mimetype" "META-INF" "OEBPS"))))
     (delete-directory source t)
     archive))
 
@@ -98,7 +97,7 @@
       (let* ((file (zr-epub-test--book version (format "book%d.epub" version) (= version 2)))
              (form `(progn
                       (require 'zr-epub)
-                      (setq zr-epub-7z-program ,zr-epub-7z-program)
+                      (setq zr-epub-tar-program ,zr-epub-tar-program)
                       (let ((book (zr-epub-open ,file)))
                         (unwind-protect
                             (let ((chapter (zr-epub-chapter book 1)))
@@ -183,6 +182,23 @@
                   ((symbol-function 'zr-epub--navigation)
                    (lambda (&rest _) (error "Broken navigation"))))
           (should-error (zr-epub-open file))))
+      (should (cl-every (lambda (root) (not (file-exists-p root))) roots))
+      (should (file-exists-p file)))))
+
+(ert-deftest zr-epub-test-corrupt-archive-failure-cleans-extraction ()
+  (zr-epub-test--with-fixture
+    (let ((file (expand-file-name "损坏 book.epub"))
+          (original (symbol-function 'make-temp-file))
+          roots)
+      (zr-epub-test--write default-directory (file-name-nondirectory file) "Not a ZIP archive")
+      (cl-letf (((symbol-function 'make-temp-file)
+                 (lambda (prefix &rest arguments)
+                   (let ((path (apply original prefix arguments)))
+                     (when (equal prefix "zr-epub-") (push path roots))
+                     path))))
+        (let ((err (should-error (zr-epub-open file))))
+          (should (string-match-p "could not extract" (error-message-string err)))))
+      (should roots)
       (should (cl-every (lambda (root) (not (file-exists-p root))) roots))
       (should (file-exists-p file)))))
 
@@ -317,7 +333,7 @@
                (require 'gnus-group)
                (require 'gnus-sum)
                (require 'zr-nndoc-epub)
-               (setq zr-epub-7z-program ,zr-epub-7z-program
+               (setq zr-epub-tar-program ,zr-epub-tar-program
                      gnus-directory ,(expand-file-name "News" workspace)
                      gnus-home-directory ,workspace
                      gnus-startup-file ,(expand-file-name ".newsrc" workspace)

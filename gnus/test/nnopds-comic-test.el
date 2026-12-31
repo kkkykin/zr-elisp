@@ -401,7 +401,7 @@
 
 (ert-deftest nnopds-comic-test-comic-mode-does-not-leak-into-epub ()
   (nnopds-comic-test--with-server 'komga
-    (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+    (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
     (nnopds-test--with-browser
       (nnopds-test--at-book)
       (nnopds-paged-test--with-images

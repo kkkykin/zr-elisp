@@ -149,7 +149,7 @@
 (ert-deftest nnopds-test-native-server-browser-lists-and-reads-known-books ()
   (dolist (subscribe '(nil t))
     (nnopds-test--with-server
-      (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+      (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
       (nnopds-test--with-browser
         (nnopds-test--at-book)
         (let ((name (gnus-browse-group-name))
@@ -171,7 +171,7 @@
 (ert-deftest nnopds-test-browser-reads-the-whole-book-without-chapter-limits ()
   (dolist (subscribe '(nil t))
     (nnopds-test--with-server
-      (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+      (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
       (nnopds-test--with-browser
         (nnopds-test--at-book)
         (when subscribe (nnopds-browse-subscribe))
@@ -235,7 +235,7 @@
               (append gnus-parameters '(("\\`nnopds[+:]" (display . nil))))))
            (gnus-parameters parameters))
       (nnopds-test--with-server
-        (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+        (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
         (nnopds-test--with-browser
           (nnopds-test--at-book)
           (let ((group (gnus-browse-group-name)))
@@ -491,7 +491,7 @@
 
 (ert-deftest nnopds-test-search-results-open-epub ()
   (nnopds-test--with-server
-    (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+    (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
     (nnopds-test--with-browser
       (nnopds-browse-search "one")
       (nnopds-test--at-book)
@@ -541,7 +541,7 @@
 (ert-deftest nnopds-test-gnus-group-deletion-persists-and-can-be-rediscovered ()
   (dolist (force '(nil t))
     (nnopds-test--with-server
-      (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+      (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
       (nnopds-test--with-browser
         (nnopds-test--at-book)
         (nnopds-browse-subscribe)
@@ -656,7 +656,7 @@
 
 (ert-deftest nnopds-test-octet-stream-epub-download-and-cache-reopen ()
   (nnopds-test--with-server
-    (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+    (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
     (nnopds-test--write opds-root "download-media-type.txt" "application/octet-stream")
     (let ((response (nnopds--request connection "GET" (nnopds--url "/content/one.epub" opds-url)
                                      nil nil '(("Accept" . "application/epub+zip")))))
@@ -681,7 +681,7 @@
 
 (ert-deftest nnopds-test-completed-download-survives-crashes-during-book-loading ()
   (nnopds-test--with-server
-    (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+    (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
     (nnopds--catalog-page connection opds-url)
     (let* ((group (car (nnopds--connection-catalog connection)))
            (key (secure-hash 'sha256 group))
@@ -1192,7 +1192,7 @@
 
 (ert-deftest nnopds-test-koreader-resume-marks-earlier-chapters-read ()
   (nnopds-test--with-koreader 'komga
-    (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+    (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
     (nnopds-test--write
      opds-root "koreader-progress.json"
      (json-serialize
@@ -1241,7 +1241,7 @@
 
 (ert-deftest nnopds-test-calibre-proxy-header-and-manual-resume ()
   (nnopds-test--with-server
-    (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+    (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
     (nnopds-close-server "library")
     (nnopds-test--write opds-root "digest-auth.txt" "enabled")
     (nnopds-test--write opds-root "ko-proxy-header.txt" "proxy-key")
@@ -1333,7 +1333,7 @@
 (ert-deftest nnopds-test-koreader-gnus-komga-and-calibre-resume-across-sessions ()
   (dolist (kind '(komga calibre))
     (nnopds-test--with-koreader kind
-      (skip-unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p)))
+      (skip-unless (and (executable-find zr-epub-tar-program) (libxml-available-p)))
       (nnopds-test--write opds-root "koreader-progress.json"
                            (json-serialize (list :document (nnopds-koreader--digest (expand-file-name "one.epub" opds-root))
                                                  :progress "/body/DocFragment[1]/body/p[1]/text().20" :percentage 0.1

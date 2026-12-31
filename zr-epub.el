@@ -9,9 +9,10 @@
 ;; `zr-epub-book-chapters', and release extracted files with `zr-epub-close'.
 ;; `zr-epub-chapter-html' lets callers supply their own link and image URLs.
 ;;
-;; Requires 7zz or 7z, and Emacs with libxml support.  EPUB container, OPF,
-;; NCX and navigation processing was informed by Vasilij Schneidermann's
-;; nov.el: https://depp.brause.cc/nov.el/nov.el .  No nov dependency is needed.
+;; Requires bsdtar (Windows' built-in tar) and Emacs with libxml support.
+;; EPUB container, OPF, NCX and navigation processing was informed by Vasilij
+;; Schneidermann's nov.el: https://depp.brause.cc/nov.el/nov.el .  No nov
+;; dependency is needed.
 
 ;;; Code:
 
@@ -25,9 +26,10 @@
   "EPUB books."
   :group 'applications)
 
-(defcustom zr-epub-7z-program nil
-  "7-Zip executable, or nil to find 7zz followed by 7z."
-  :type '(choice (const :tag "Find automatically" nil) string)
+(defcustom zr-epub-tar-program (if (eq system-type 'windows-nt) "tar" "bsdtar")
+  "Libarchive tar executable used to extract EPUB files.
+Defaults to Windows' built-in tar on Windows and bsdtar elsewhere."
+  :type 'string
   :group 'zr-epub)
 
 (cl-defstruct (zr-epub-book (:constructor zr-epub--make-book))
@@ -135,17 +137,16 @@ External URLs and paths escaping the EPUB are rejected."
     (secure-hash 'sha256 (current-buffer))))
 
 (defun zr-epub--extract (file root)
-  "Extract FILE into ROOT with 7-Zip."
-  (let ((program (or zr-epub-7z-program
-                     (executable-find "7zz") (executable-find "7z")
-                     (error "Install 7zz or 7z, or set zr-epub-7z-program"))))
+  "Extract FILE into ROOT with libarchive tar."
+  (let ((program (or (executable-find zr-epub-tar-program)
+                     (error "Install %s, or set zr-epub-tar-program"
+                            zr-epub-tar-program))))
     (with-temp-buffer
       (let ((coding-system-for-read 'utf-8-unix))
         (unless (eq 0 (call-process program nil t nil
-                                    "x" "-y" "-bd" "-bb0" "-sccUTF-8"
-                                    (concat "-o" root) "--" file))
-          (error "7-Zip could not extract %s: %s"
-                 file (string-trim (buffer-string))))))))
+                                    "-xf" file "-C" root))
+          (error "%s could not extract %s: %s"
+                 zr-epub-tar-program file (string-trim (buffer-string))))))))
 
 (defun zr-epub--navigation (root package resources)
   "Read navigation titles from PACKAGE and RESOURCES inside ROOT.

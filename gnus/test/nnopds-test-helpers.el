@@ -78,8 +78,8 @@
 
 (defun nnopds-test--publication (connection &optional number)
   "Load publication NUMBER from CONNECTION through the Gnus interface."
-  (unless (and (or (executable-find "7zz") (executable-find "7z")) (libxml-available-p))
-    (ert-skip "Requires 7-Zip and libxml"))
+  (unless (and (executable-find zr-epub-tar-program) (libxml-available-p))
+    (ert-skip "Requires libarchive tar and libxml"))
   (let* ((page (nnopds--catalog-page connection (nnopds--connection-url connection)))
          (entries (plist-get page :entries))
          (publications (delq nil (seq-mapcat

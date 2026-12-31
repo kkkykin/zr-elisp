@@ -12,7 +12,7 @@
 | `zr-epub` | EPUB 章节 | — |
 | `zr-doc-view` | PDF、CBZ、EPUB 页图 | CBZ 的 Divina 页图 |
 
-HTTP 请求需要 `curl`，EPUB 章节解析需要 libxml 和 `7zz`/`7z`。
+HTTP 请求需要 `curl`，EPUB 章节解析需要 libxml 和 `bsdtar`（Windows 使用系统自带的 `tar`）。
 PDF 和 CBZ 的下载验证以及本地分页需要提供 `run` 和 `draw` 命令的 `mutool`。
 显示页图需要支持相应图片格式的图形 Emacs。
 
@@ -290,7 +290,8 @@ Divina 取图位于 `nnopds-comic.el`，本地文档的 Gnus 页图渲染位于
 `zr-epub` 是独立的 EPUB 库，不加载 Gnus，也不提供 `nnepub` select method。
 原来配置了 `nnepub` 的话，移除对应的 select method；本地单本仍可用 `zr-nndoc-epub` 打开。
 它解析 EPUB 2 NCX、EPUB 3 导航和 OPF spine；脚注等补充 XHTML 资源排在正文之后。
-需要支持 libxml 的 Emacs，以及 `7zz` 或 `7z`；可用 `zr-epub-7z-program` 指定程序。
+需要支持 libxml 的 Emacs，以及 `bsdtar`；Windows 默认使用系统自带的 `tar`。
+可用 `zr-epub-tar-program` 指定程序。
 EPUB 解析参考 nov.el，无需安装 nov 或 esxml。
 
 ```elisp
@@ -375,7 +376,7 @@ make check-parens byte-compile FILE='zr-epub.el $(wildcard gnus/*.el)'
 make clean
 ```
 
-测试会使用实际 7-Zip 创建 EPUB 2/3 文件，验证独立解析、OPDS 阅读，以及
+测试会使用实际 `bsdtar`（Windows 上为 `tar`）创建 EPUB 2/3 文件，验证独立解析、OPDS 阅读，以及
 单本和临时 group 的正文、脚注跳转、资源清理和用户参数覆盖。
 OPDS 测试启动本地 Python HTTP 服务，验证导航、分页、下载缓存、认证、
 进度同步及独立 Gnus 会话的恢复位置。KOReader 测试依据
@@ -388,4 +389,4 @@ OPDS 测试启动本地 Python HTTP 服务，验证导航、分页、下载缓�
 PDF 测试使用真实 `mutool` 验证有效页尺寸、下载校验、按需渲染、分辨率缓存、
 整屏与逐页导航、失败重试、取消和离线重开。
 图像解码和显示能力在 nox Emacs 中使用替身，网络、图片文件和 Gnus 会话实际运行。
-未安装 `7zz`/`7z`、`mutool` 或 Emacs 不支持 libxml 时，需要相应依赖的测试会跳过。
+未安装 `bsdtar`（Windows 上为 `tar`）、`mutool` 或 Emacs 不支持 libxml 时，需要相应依赖的测试会跳过。

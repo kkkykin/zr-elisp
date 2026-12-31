@@ -277,7 +277,7 @@ os.execv(%s, [%s] + sys.argv[1:])
 (ert-deftest nnopds-mupdf-test-epub-pages-use-a-separate-gnus-group ()
   (nnopds-test--with-server
     (skip-unless (and (executable-find nnopds-mupdf-program)
-                      (or (executable-find "7zz") (executable-find "7z"))
+                      (executable-find zr-epub-tar-program)
                       (libxml-available-p)))
     (nnopds-test--with-browser
       (nnopds-test--at-book)
