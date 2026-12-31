@@ -14,7 +14,6 @@
 (defvar erc-message-parsed nil)
 
 (declare-function erc-button-press-button "erc-button" (&rest ignore))
-(declare-function speedbar-select-attached-frame "speedbar" ())
 
 (defun zr-erc-call-in-button-source (origin function &rest arguments)
   "Call FUNCTION with ARGUMENTS in a preview button's ORIGIN.
@@ -44,8 +43,6 @@ other buttons can still work in a disconnected source buffer."
   (if-let* ((origin (get-text-property (point) 'zr-erc-button-source)))
       (let ((callback (get-text-property (point) 'erc-callback))
             (data (get-text-property (point) 'erc-data)))
-        (when (and (derived-mode-p 'speedbar-mode) (bound-and-true-p speedbar-frame))
-          (speedbar-select-attached-frame))
         (apply #'zr-erc-call-in-button-source origin callback data))
     (erc-button-press-button)))
 

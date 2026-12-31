@@ -70,11 +70,12 @@ when `ZR_ERC_REPLY_TEST_PORT` names its listening port. The integration test
 also sends a Unicode `RELAYMSG`: configure the isolated Ergo with
 `server.casemapping: permissive` and `server.relaymsg.available-to-chanops: true`.
 
-## Message views and Speedbar
+## Message views
 
 `zr-erc-views` provides three message streams, inspired by Ement's mentions
-and notifications buffers. All three work directly in Speedbar. Opening
-the view preserves the selected window and editing point:
+and notifications buffers. All three use a read-only `*ERC Views*` buffer
+in `zr-erc-views-mode`. Opening the view preserves the selected window
+and editing point:
 
 | View | Messages |
 | --- | --- |
@@ -93,16 +94,16 @@ Server joins, parts and other protocol status lines are not collected.
 (erc-zr-views-mode 1)              ; Start collecting before messages arrive.
 ;; Or add zr-views to erc-modules before connecting.
 
-(zr-erc-views)                    ; Speedbar, initially rules.
+(zr-erc-views)                    ; Right side window, initially rules.
 ```
 
-`zr-erc-views-default-view` selects the initial Speedbar view and
+`zr-erc-views-default-view` selects the initial view and
 defaults to `rules`. Set it to `mentions` or `notifications` to choose
 another default. Explicit view arguments and prefix selection take
 precedence.
 
 `zr-erc-views-message-max-length` defaults to 300 characters per message
-body in Speedbar, including an ellipsis when shortened. The limit
+body in the view buffer, including an ellipsis when shortened. The limit
 applies after IRC styling and `zr-display` formatting; it excludes the
 metadata header. Nil displays the complete body; zero hides the body.
 Truncation affects display only: rules, mentions, retained history and
@@ -115,9 +116,9 @@ press `g` to update retained previews.
 ```
 
 In the message area, `n`/`p` move down/up, `m` selects mentions, `N`
-notifications and `r` rules. Speedbar retains its native `n`/`p` movement
-commands. `g` refreshes after changing rules. `RET` or clicking message text
-outside a link visits its original ERC text. If ERC has truncated
+notifications and `r` rules. `g` refreshes after changing rules.
+`RET` outside a link or clicking a message header visits its original ERC
+text. If ERC has truncated
 the original or its buffer has been killed, navigation reports that the
 original is unavailable. Messages show their time, network/server,
 channel, sender and body, retaining explicit newlines and IRC text styles.
@@ -125,8 +126,8 @@ Messages follow one another without added blank lines; an empty body shows
 only its metadata header.
 Readers at the end follow new messages; readers elsewhere keep their place.
 
-Speedbar shows read-only messages while you work in another buffer. It has
-no input, send or reply commands. Message and link navigation remain
+The view buffer shows read-only messages while you work in another buffer.
+It has no input, send or reply commands. Message and link navigation remain
 available if you explicitly select its window.
 
 While `erc-zr-views-mode` is enabled, it remaps `erc-track-switch-buffer`
@@ -140,15 +141,15 @@ module removes that remap and restores ERC's original command. Enable
 | `C-u C-c C-SPC` | Compose for the latest message's channel or query. |
 | `C-2 C-c C-SPC` | Compose for the second-latest message's channel or query. |
 
-Positive numeric prefixes count messages backwards in the ERC Speedbar
-view, including its buffer-local rules. Without an ERC Speedbar view,
+Positive numeric prefixes count messages backwards in the ERC view
+buffer, including its buffer-local rules. Without an ERC view buffer,
 the default filter is used. The command reads text in the minibuffer
 without selecting the view or source conversation. The prompt identifies
 only the original server and channel.
 
-The captured message is highlighted in Speedbar throughout editing;
+The captured message is highlighted in the view throughout editing;
 refreshes keep the highlight on that same message.
-`zr-erc-views-scroll-to-selection` defaults to `t` and scrolls Speedbar
+`zr-erc-views-scroll-to-selection` defaults to `t` and scrolls the view
 to the highlight. Set it to `nil` to preserve the reading position.
 
 If the highlight is offscreen, `zr-erc-views-context-when-offscreen`
@@ -184,7 +185,8 @@ source ERC draft and its editing point are preserved. Cancel with `C-g`;
 minibuffer history is available on the next invocation. Messages sent
 from ordinary ERC buffers continue to be collected for the rules view.
 
-Speedbar wraps visually to its window width, including narrow side windows.
+The view buffer wraps visually to its window width, including narrow side
+windows.
 Resizing a window changes wrapping without inserting newlines
 or copying the source conversation's filled line breaks.
 
@@ -206,11 +208,11 @@ the live source conversation through `zr-erc-views-format-functions`.
 The views retain native ERC URL buttons and `zr-link` actions from source
 messages. Enable `erc-button-mode` for native URLs and `erc-zr-link-mode`
 for file, ERC command, Org and tag-derived links before messages arrive.
-`RET` or mouse-2 on a link activates it; Speedbar mouse clicks do the same.
+`RET` or clicking a link activates it.
 Display replacements can change a link's label while keeping its original
 target. A link cut by the preview length limit is not made into a link button.
 
-`M-x zr-erc-link-open` works in Speedbar with its usual behavior:
+`M-x zr-erc-link-open` works in the view buffer with its usual behavior:
 activate the link at point or the nearest allowed one before point; with
 a region or prefix argument, fetch file links in that range. Actions and
 file requests use each button's original ERC buffer and captured rule
@@ -220,13 +222,40 @@ opening, unless explicitly overridden with a buffer-local value in the view.
 Receiving or refreshing messages never opens or fetches their links.
 
 `M-x zr-erc-views` enables collection if needed. A prefix argument
-prompts for the initial view. Speedbar also offers `ERC Mentions`, `ERC
-Notifications` and `ERC Rules` in its Displays menu while the module is
-enabled. It uses Speedbar's normal frame/window settings, including
-`speedbar-prefer-window` in Emacs versions that provide it. Disabling
-`erc-zr-views-mode` removes the displays and hooks, releases history and
-returns an active ERC Speedbar to its previous display. Loading the
-library alone does not enable the module.
+prompts for the initial view. The buffer uses `special-mode`: `m`, `N`
+and `r` select mentions, notifications and rules, `g` refreshes, and `q`
+closes its window. Message headers are buttons that visit the original
+conversation; links retain their original actions.
+
+`zr-erc-views-display` chooses the display style:
+
+| Value | Display |
+| --- | --- |
+| `side-window` (default) | Side window, on the right by default. |
+| `frame` | Separate frame, reused on subsequent invocations. |
+| `buffer` | Ordinary window selected by `display-buffer`. |
+
+`zr-erc-views-side` can be `right`, `left`, `top` or `bottom`.
+`zr-erc-views-width` defaults to 40 columns for left/right side windows;
+`zr-erc-views-height` defaults to 0.3 of the frame height for top/bottom
+side windows. Integers specify columns or lines; floats specify frame
+fractions. `zr-erc-views-frame-parameters` configures newly created frames
+and defaults to `((width . 60) (height . 30))`. All styles respect
+`display-buffer-alist` and preserve the selected window.
+
+```elisp
+(setq zr-erc-views-display 'side-window
+      zr-erc-views-side 'right
+      zr-erc-views-width 40)
+;; Alternatives:
+;; (setq zr-erc-views-display 'frame)
+;; (setq zr-erc-views-display 'buffer)
+```
+
+Disabling `erc-zr-views-mode` removes collection hooks and releases history
+and source markers. An existing view buffer stays open and shows that
+collection is disabled. Loading the library alone does not enable the
+module or create a buffer, window or frame.
 
 Rules use the same `:selector` as other zr-erc modules. Conditions within
 a selector must all match; separate rules allow different sender/channel
